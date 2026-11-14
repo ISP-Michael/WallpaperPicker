@@ -116,9 +116,9 @@ Item {
 
     readonly property string iconSource: icon !== "" ? Quickshell.iconPath(icon, true) : ""
 
-    width: 32
-    height: 32
-    radius: 16
+    width: 30
+    height: 30
+    radius: 15
     color: buttonMouse.containsMouse ? "#1AFFFFFF" : "transparent"
 
     PillIcon {
@@ -171,9 +171,9 @@ Item {
     // Active colour name ───────────────────────────────────────────────────
 
     Rectangle {
-      width: 90
-      height: 32
-      radius: 16
+      width: 86
+      height: 28
+      radius: 14
       color: "#14FFFFFF"
 
       Row {
@@ -254,9 +254,9 @@ Item {
     }
 
     Rectangle {
-      width: 96
-      height: 32
-      radius: 16
+      width: 90
+      height: 28
+      radius: 14
       color: "#14FFFFFF"
       opacity: root.themeBusy ? 0.55 : 1.0
 
@@ -360,9 +360,9 @@ Item {
 
     Rectangle {
       id: searchBox
-      width: 220
-      height: 32
-      radius: 16
+      width: 200
+      height: 28
+      radius: 14
       color: "#14FFFFFF"
 
       Row {

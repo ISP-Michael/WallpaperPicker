@@ -1411,18 +1411,6 @@ ShellRoot {
                 }
 
                 Rectangle {
-                  anchors.fill: parent
-                  radius: 12
-                  color: "transparent"
-                  border.width: gridTile.current ? 2.5 : 1
-                  border.color: gridTile.current
-                    ? root.colAccent
-                    : (gridTile.hovered
-                      ? Qt.rgba(root.colAccent.r, root.colAccent.g, root.colAccent.b, 0.55)
-                      : "#33FFFFFF")
-                }
-
-                Rectangle {
                   anchors {
                     left: parent.left
                     right: parent.right

@@ -160,40 +160,6 @@ Item {
     }
   }
 
-  // ── Border ────────────────────────────────────────────────────────────────
-
-  Shape {
-    width: card.width
-    height: card.height
-    antialiasing: true
-    preferredRendererType: Shape.CurveRenderer
-
-    ShapePath {
-      fillColor: "transparent"
-      strokeColor: card.isCurrent
-        ? card.accent
-        : (card.hovered
-          ? Qt.rgba(card.accent.r, card.accent.g, card.accent.b, 0.65)
-          : "#66000000")
-      strokeWidth: card.isCurrent ? 2.0 : 1.2
-
-      Behavior on strokeColor {
-        ColorAnimation { duration: 180 }
-      }
-
-      startX: card.tlOutX
-      startY: 0
-      PathLine { x: card.trInX; y: 0 }
-      PathQuad { x: card.trOutX; y: card.trOutY; controlX: card.topRight; controlY: 0 }
-      PathLine { x: card.brInX; y: card.brInY }
-      PathQuad { x: card.brOutX; y: card.height; controlX: card.botRight; controlY: card.height }
-      PathLine { x: card.blInX; y: card.height }
-      PathQuad { x: card.blOutX; y: card.blOutY; controlX: card.botLeft; controlY: card.height }
-      PathLine { x: card.tlInX; y: card.tlInY }
-      PathQuad { x: card.tlOutX; y: 0; controlX: card.topLeft; controlY: 0 }
-    }
-  }
-
   // ── Applied-wallpaper marker ──────────────────────────────────────────────
 
   Rectangle {
