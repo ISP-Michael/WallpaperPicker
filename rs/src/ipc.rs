@@ -12,6 +12,7 @@ pub enum Cmd {
     Close,
     Toggle,
     Ping,
+    Status,
     Reload,
     Apply(PathBuf),
     Quit,
@@ -35,6 +36,9 @@ pub fn parse(line: &str) -> Option<Cmd> {
     }
     if line == "ping" {
         return Some(Cmd::Ping);
+    }
+    if line == "status" {
+        return Some(Cmd::Status);
     }
     if line == "reload" {
         return Some(Cmd::Reload);

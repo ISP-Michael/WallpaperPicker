@@ -126,6 +126,20 @@ impl Daemon {
             Msg::Command { cmd, reply } => {
                 let answer = match cmd {
                     Cmd::Ping => "pong".to_string(),
+                    Cmd::Status => format!(
+                        "size={}x{} visible={} items={} selected={} current={} theme={}",
+                        self.width,
+                        self.height,
+                        self.visible,
+                        self.ui.all.len(),
+                        self.ui.selected,
+                        self.ui
+                            .current
+                            .as_ref()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_else(|| "-".into()),
+                        self.ui.theme.mode
+                    ),
                     Cmd::Open => {
                         self.open();
                         "ok".to_string()

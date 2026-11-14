@@ -20,6 +20,8 @@ pkg-config). Отдельно ставить Rust в систему не нуж�
 ./run.sh open
 ./run.sh close
 ./run.sh ping
+./run.sh status    # размер surface, видимость, число обоев, текущая, тема
+./run.sh quit      # остановить демон
 ```
 
 `run.sh` сам собирает debug-бинарь, если его нет, и запускает демон при первом

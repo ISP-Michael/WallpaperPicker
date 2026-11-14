@@ -19,7 +19,7 @@ const USAGE: &str = "\
 wallpaper-picker — нативный пикер обоев для Hyprland и Noctalia
 
 usage:
-  wallpaper-picker [toggle|open|close|reload|ping]
+  wallpaper-picker [toggle|open|close|reload|ping|status|quit]
   wallpaper-picker apply <path>
   wallpaper-picker daemon                 запустить демон в форграунде
   wallpaper-picker render --out FILE      отрисовать кадр в PNG без Wayland
@@ -80,9 +80,12 @@ fn run_client(line: &str) {
 }
 
 fn report_reply(reply: &str) {
-    if reply != "ok" && reply != "pong" {
+    if reply.starts_with("error") {
         eprintln!("wallpaper-picker: {reply}");
         std::process::exit(1);
+    }
+    if reply != "ok" && reply != "pong" {
+        println!("{reply}");
     }
 }
 
