@@ -30,22 +30,28 @@
 6. `SUPER+W` / `SUPER+SHIFT+W` в Hyprland.
 
 ## Сделано (14.11.2026)
-- Каркас `rs/` (crate `wallpaper-picker`): `config`, `theme`, `wallpapers`, `text`,
-  `render`, `ui`, `ipc`, `wayland`, `main`.
+- QML-паритет: полноэкранный предпросмотр обоины, капсула 841×46 со всеми
+  кнопками, coverflow (боковые 135×420, текущая 900×420, скос 30), сетка 5 колонок,
+  цветовые фильтры по доминирующему цвету, поиск, random/refresh/theme.
 - Демон: layer-shell Overlay + Exclusive-клавиатура, скрыт до `open`/`toggle`,
-  IPC `$XDG_RUNTIME_DIR/wallpaper-picker-rs.sock`.
-- Превью 424×238 и кэш; фоновая генерация при старте демона.
-- Offscreen-режим `wallpaper-picker render --out file.png` — проверка вёрстки без
-  вывода окна на экран.
+  IPC `$XDG_RUNTIME_DIR/wallpaper-picker-rs.sock` (+ `status`, `quit`).
+- Анимации: слайд карточек 110 мс OutCubic, кроссфейд фона 200 мс, кадры через
+  `wl_surface.frame` (без таймера и без постоянной перерисовки).
+- Превью 424×238 в `thumbs-rs`, полноразмерный кадр 1600×900 — в фоне; текущая
+  карточка и фон используют его после загрузки.
+- Offscreen: `wallpaper-picker render --out file.png` с `--grid`, `--filter`,
+  `--query`, `--select`, `--width`, `--height`.
 - Dev-shell во `flake.nix` (rustc/cargo/clippy/rustfmt/libxkbcommon/pkg-config).
-- Пока нет: поиска по подстроке с вводом (есть), цветных фильтров, grid/carousel
-  переключателя, темы dark/light кнопкой, анимаций, coverflow, установки в HM.
+- QML fallback: убран мягкий порог маски (0.3/0.3 → 0), sourceSize текущей карточки
+  900 вместо 1920 — границы должны стать чётче.
+- Пока нет: I-beam/hand-курсоров, hover-анимаций, спиннера загрузки, установки в HM;
+  `SUPER+W` всё ещё запускает QML.
 
 ## Parity (1–2 недели)
-- Coverflow-геометрия/скос, анимации 90/110/150 мс.
-- Поиск с debounce, цветовые фильтры, grid.
-- Превью-воркеры, фолбэк на оригинал, обработка ошибок.
-- Палитра Noctalia (`primary/surface/on_surface/outline`), dark/light.
+- Coverflow-геометрия/скос, анимации 90/110/150 мс. (сделано: 110 мс + фон 200 мс)
+- Поиск с debounce, цветовые фильтры, grid. (сделано)
+- Превью-воркеры, фолбэк на оригинал, обработка ошибок. (сделано)
+- Палитра Noctalia (`primary/surface/on_surface/outline`), dark/light. (сделано)
 - Замер RSS/CPU; сравнение с QML; переключение только после стабильности.
 
 ## Риски

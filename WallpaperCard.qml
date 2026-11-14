@@ -126,8 +126,8 @@ Item {
     layer.effect: MultiEffect {
       maskEnabled: true
       maskSource: maskItem
-      maskThresholdMin: 0.3
-      maskSpreadAtMin: 0.3
+      maskThresholdMin: 0.0
+      maskSpreadAtMin: 0.0
     }
 
     Rectangle {
@@ -144,9 +144,7 @@ Item {
       asynchronous: true
       cache: false
       smooth: true
-      sourceSize.width: card.isCurrent
-        ? (card.window ? card.window.width : card.expandedWidth)
-        : card.sliceWidth
+      sourceSize.width: card.isCurrent ? card.expandedWidth : card.sliceWidth
       sourceSize.height: card.isCurrent ? 0 : card.cardHeight
     }
 

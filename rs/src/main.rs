@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use render::Renderer;
-use ui::UiState;
+use render::{Renderer, Scene};
+use ui::{UiState, ViewMode};
 
 const USAGE: &str = "\
 wallpaper-picker — нативный пикер обоев для Hyprland и Noctalia
@@ -117,6 +117,10 @@ fn render_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut out: Option<PathBuf> = None;
     let mut width: u32 = 1920;
     let mut height: u32 = 1080;
+    let mut grid = false;
+    let mut query: Option<String> = None;
+    let mut filter: Option<String> = None;
+    let mut select: Option<usize> = None;
     let mut index = 0;
 
     while index < args.len() {
@@ -137,6 +141,19 @@ fn render_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     height = value.parse()?;
                 }
             }
+            "--grid" => grid = true,
+            "--query" => {
+                index += 1;
+                query = args.get(index).cloned();
+            }
+            "--filter" => {
+                index += 1;
+                filter = args.get(index).cloned();
+            }
+            "--select" => {
+                index += 1;
+                select = args.get(index).and_then(|value| value.parse().ok());
+            }
             other => return Err(format!("unknown render argument: {other}").into()),
         }
         index += 1;
@@ -154,25 +171,47 @@ fn render_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut thumbs = HashMap::new();
-    for item in &ui.all {
-        if let Some(pixmap) = wallpapers::load_thumb(item) {
-            thumbs.insert(item.path.clone(), pixmap);
+    for index in 0..ui.all.len() {
+        if let Some(pixmap) = wallpapers::load_thumb(&mut ui.all[index]) {
+            thumbs.insert(ui.all[index].path.clone(), pixmap);
         }
     }
+    ui.rebuild(ui.selected_path());
 
-    if let Some(current) = &ui.current {
-        if let Some(position) = ui
-            .filtered
+    if let Some(query) = query {
+        ui.set_query(query);
+    }
+    if let Some(filter) = filter {
+        if let Some(position) = crate::theme::CATEGORIES
             .iter()
-            .position(|&item| &ui.all[item].path == current)
+            .position(|category| category.id == filter)
         {
-            ui.selected = position;
-            let layout = ui.layout(width, height);
-            ui.ensure_visible(&layout);
+            ui.set_filter(position);
         }
     }
+    if let Some(position) = select {
+        ui.selected = position.min(ui.filtered.len().saturating_sub(1));
+    }
+    if grid {
+        ui.view = ViewMode::Grid;
+    }
 
-    let pixmap = Renderer::new().render(width, height, &ui, &thumbs);
+    let layout = ui.frame(width, height);
+    ui.ensure_grid_visible(&layout.grid);
+
+    let renderer = Renderer::new();
+    let current_image = ui
+        .selected_path()
+        .and_then(|path| wallpapers::load_full(&path));
+    let background = renderer.build_background(current_image.as_ref(), width, height, &ui.theme);
+    let scene = Scene {
+        thumbs: &thumbs,
+        current_image: current_image.as_ref(),
+        background: Some(&background),
+        background_fade: None,
+        card_x: None,
+    };
+    let pixmap = renderer.render(width, height, &ui, &scene);
     pixmap.save_png(&out)?;
     println!("{}", out.display());
     Ok(())

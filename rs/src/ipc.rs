@@ -21,6 +21,7 @@ pub enum Cmd {
 pub enum Msg {
     Command { cmd: Cmd, reply: Sender<String> },
     ThumbsReady,
+    FullImage { path: PathBuf, image: Option<tiny_skia::Pixmap> },
 }
 
 pub fn parse(line: &str) -> Option<Cmd> {
