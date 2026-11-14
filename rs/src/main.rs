@@ -199,7 +199,7 @@ fn render_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let layout = ui.frame(width, height);
     ui.ensure_grid_visible(&layout.grid);
 
-    let renderer = Renderer::new();
+    let mut renderer = Renderer::new();
     let current_image = ui
         .selected_path()
         .and_then(|path| wallpapers::load_full(&path));

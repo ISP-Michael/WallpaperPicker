@@ -62,6 +62,7 @@ pub struct Daemon {
     background_fade: Option<(Instant, Pixmap)>,
     card_anim: HashMap<PathBuf, CardAnimation>,
     frame_pending: bool,
+    instant: bool,
 
     shift: bool,
     wheel_accum: f64,
@@ -140,6 +141,7 @@ impl Daemon {
             background_fade: None,
             card_anim: HashMap::new(),
             frame_pending: false,
+            instant: false,
             shift: false,
             wheel_accum: 0.0,
             last_wheel: Instant::now(),
@@ -348,7 +350,9 @@ impl Daemon {
             let frame = self.ui.frame(self.width, self.height);
             self.ui.ensure_grid_visible(&frame.grid);
         }
-        self.start_card_animation();
+        if !self.instant {
+            self.start_card_animation();
+        }
 
         let width = self.width;
         let height = self.height;
@@ -360,14 +364,14 @@ impl Daemon {
             .as_ref()
             .map(|(start, _)| start.elapsed())
             .unwrap_or(Duration::MAX);
-        let fade = if fade_elapsed < Duration::from_millis(200) {
+        let fade = if self.instant || fade_elapsed >= Duration::from_millis(200) {
+            None
+        } else {
             self.background_fade.as_ref().map(|(_, pixmap)| {
                 let t = (fade_elapsed.as_secs_f32() / 0.2).clamp(0.0, 1.0);
                 let eased = 1.0 - (1.0 - t).powi(3);
                 (pixmap, eased)
             })
-        } else {
-            None
         };
 
         let card_x = self.card_positions();
@@ -413,6 +417,14 @@ impl Daemon {
             return;
         }
         self.layer.commit();
+    }
+
+    fn draw_static(&mut self) {
+        self.card_anim.clear();
+        self.background_fade = None;
+        self.instant = true;
+        self.draw();
+        self.instant = false;
     }
 
     fn start_card_animation(&mut self) {
@@ -527,7 +539,9 @@ impl Daemon {
         }
 
         let source = self.images.get(&path).or_else(|| self.thumbs.get(&path));
-        if let Some((_, _, _, old)) = self.background.take() {
+        if self.instant {
+            self.background = None;
+        } else if let Some((_, _, _, old)) = self.background.take() {
             self.background_fade = Some((Instant::now(), old));
         }
         let background = self
@@ -602,7 +616,7 @@ impl Daemon {
             } else {
                 self.ui.focus = Focus::List;
             }
-            self.draw();
+            self.draw_static();
             return;
         }
 
@@ -652,7 +666,7 @@ impl Daemon {
                 caret -= 1;
                 self.ui.set_query_at(query.into_iter().collect(), caret);
                 self.ui.focus = Focus::Search;
-                self.draw();
+                self.draw_static();
             }
             return;
         }
@@ -661,7 +675,7 @@ impl Daemon {
                 query.remove(caret);
                 self.ui.set_query_at(query.into_iter().collect(), caret);
                 self.ui.focus = Focus::Search;
-                self.draw();
+                self.draw_static();
             }
             return;
         }
@@ -679,7 +693,7 @@ impl Daemon {
             if changed {
                 self.ui.set_query_at(query.into_iter().collect(), caret);
                 self.ui.focus = Focus::Search;
-                self.draw();
+                self.draw_static();
             }
         }
     }
@@ -866,6 +880,7 @@ impl Daemon {
                 self.ui.reload();
                 self.invalidate_background();
                 self.load_thumbs();
+                self.renderer.clear_cache();
                 self.ui.message = None;
             }
             Err(err) => {

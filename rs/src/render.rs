@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use tiny_skia::{
@@ -11,8 +11,20 @@ use crate::theme::{Color, Theme, CATEGORIES};
 use crate::ui::{Frame, Hover, Rect, UiState, ViewMode};
 use crate::wallpapers::Item;
 
+const CARD_SCALE: f32 = 2.0;
+
 pub struct Renderer {
     pub text: TextRenderer,
+    cards: HashMap<CardKey, Pixmap>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CardKey {
+    path: PathBuf,
+    current: bool,
+    hovered: bool,
+    has_image: bool,
+    hires: bool,
 }
 
 pub struct Scene<'a> {
@@ -27,10 +39,15 @@ impl Renderer {
     pub fn new() -> Self {
         Self {
             text: TextRenderer::load(),
+            cards: HashMap::new(),
         }
     }
 
-    pub fn render(&self, width: u32, height: u32, ui: &UiState, scene: &Scene) -> Pixmap {
+    pub fn clear_cache(&mut self) {
+        self.cards.clear();
+    }
+
+    pub fn render(&mut self, width: u32, height: u32, ui: &UiState, scene: &Scene) -> Pixmap {
         let mut pixmap = Pixmap::new(width, height).expect("valid surface size");
 
         let background = scene.background;
@@ -396,26 +413,29 @@ impl Renderer {
     }
 
     fn draw_carousel(
-        &self,
+        &mut self,
         pixmap: &mut Pixmap,
         frame: &Frame,
         ui: &UiState,
         scene: &Scene,
     ) {
         let cards = ui.visible_carousel();
+        let mut keep = HashSet::new();
         for (index, delta) in cards.iter().rev() {
-            self.draw_card(pixmap, frame, ui, scene, *index, *delta);
+            self.draw_card(pixmap, frame, ui, scene, *index, *delta, &mut keep);
         }
+        self.cards.retain(|key, _| keep.contains(key));
     }
 
     fn draw_card(
-        &self,
+        &mut self,
         pixmap: &mut Pixmap,
         frame: &Frame,
         ui: &UiState,
         scene: &Scene,
         index: usize,
         delta: i32,
+        keep: &mut HashSet<CardKey>,
     ) {
         let Some(&item_index) = ui.filtered.get(index) else {
             return;
@@ -426,24 +446,59 @@ impl Renderer {
             .and_then(|positions| positions.get(&item.path).copied())
             .unwrap_or_else(|| frame.carousel.card_x(delta));
         let rect = frame.carousel.card_rect_at(delta, x);
-        let path = card_path(&rect, frame.carousel.skew, 16.0);
-
-        let image = if delta == 0 {
+        let current = delta == 0;
+        let image = if current {
             scene.current_image.or_else(|| scene.thumbs.get(&item.path))
         } else {
             scene.thumbs.get(&item.path)
         };
+        let hovered = !current && ui.hover == Hover::Card(index);
 
-        match image {
-            Some(image) => draw_cover(pixmap, image, rect, Some(&path), None),
-            None => fill_path_color(pixmap, &path, ui.theme.surface_variant.to_skia()),
+        let key = CardKey {
+            path: item.path.clone(),
+            current,
+            hovered,
+            has_image: image.is_some(),
+            hires: current && scene.current_image.is_some(),
+        };
+        keep.insert(key.clone());
+
+        if !self.cards.contains_key(&key) {
+            let card = build_card(
+                image,
+                rect.w,
+                rect.h,
+                current,
+                hovered,
+                frame.carousel.skew,
+                ui.theme.surface_variant,
+            );
+            self.cards.insert(key.clone(), card);
         }
 
-        if delta != 0 {
-            let hovered = ui.hover == Hover::Card(index);
-            let alpha = if hovered { 24 } else { 85 };
-            fill_path_color(pixmap, &path, SkColor::from_rgba8(0, 0, 0, alpha));
-        } else {
+        if let Some(card) = self.cards.get(&key) {
+            let mut paint = Paint::default();
+            paint.shader = Pattern::new(
+                card.as_ref(),
+                SpreadMode::Pad,
+                FilterQuality::Bilinear,
+                1.0,
+                Transform::from_row(
+                    1.0 / CARD_SCALE,
+                    0.0,
+                    0.0,
+                    1.0 / CARD_SCALE,
+                    rect.x,
+                    rect.y,
+                ),
+            );
+            paint.anti_alias = true;
+            if let Some(target) = SkRect::from_xywh(rect.x, rect.y, rect.w, rect.h) {
+                pixmap.fill_rect(target, &paint, Transform::identity(), None);
+            }
+        }
+
+        if current {
             if ui.current.as_deref() == Some(item.path.as_path()) {
                 let badge = Rect {
                     x: rect.right() - 42.0,
@@ -684,6 +739,39 @@ impl Renderer {
             false,
         );
     }
+}
+
+fn build_card(
+    image: Option<&Pixmap>,
+    width: f32,
+    height: f32,
+    current: bool,
+    hovered: bool,
+    skew: f32,
+    placeholder: Color,
+) -> Pixmap {
+    let scaled_w = (width * CARD_SCALE).round().max(1.0) as u32;
+    let scaled_h = (height * CARD_SCALE).round().max(1.0) as u32;
+    let mut pixmap = Pixmap::new(scaled_w, scaled_h).expect("valid card size");
+    let rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: scaled_w as f32,
+        h: scaled_h as f32,
+    };
+    let path = card_path(&rect, skew * CARD_SCALE, 16.0 * CARD_SCALE);
+
+    match image {
+        Some(image) => draw_cover(&mut pixmap, image, rect, Some(&path), None),
+        None => fill_path_color(&mut pixmap, &path, placeholder.to_skia()),
+    }
+
+    if !current {
+        let alpha = if hovered { 24 } else { 85 };
+        fill_path_color(&mut pixmap, &path, SkColor::from_rgba8(0, 0, 0, alpha));
+    }
+
+    pixmap
 }
 
 fn draw_cover(

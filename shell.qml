@@ -473,12 +473,17 @@ ShellRoot {
       const matches = matchSet[row.path] === true;
       const oldRank = row.visibleRank;
 
-      carouselModel.setProperty(i, "matches", matches);
+      if (row.matches !== matches)
+        carouselModel.setProperty(i, "matches", matches);
 
-      if (matches)
-        carouselModel.setProperty(i, "visibleRank", rank++);
-      else if (oldRank === undefined || oldRank < 0)
-        carouselModel.setProperty(i, "visibleRank", 0);
+      if (matches) {
+        if (row.visibleRank !== rank)
+          carouselModel.setProperty(i, "visibleRank", rank);
+        rank++;
+      } else if (oldRank === undefined || oldRank < 0) {
+        if (row.visibleRank !== 0)
+          carouselModel.setProperty(i, "visibleRank", 0);
+      }
     }
 
     gridModel.clear();
@@ -532,9 +537,11 @@ ShellRoot {
       }
     }
 
-    carousel.currentIndex = carouselIndex;
+    if (carousel.currentIndex !== carouselIndex)
+      carousel.currentIndex = carouselIndex;
     carousel.refreshMatching();
-    grid.currentIndex = gridIndex;
+    if (grid.currentIndex !== gridIndex)
+      grid.currentIndex = gridIndex;
     updateBackground();
   }
 
