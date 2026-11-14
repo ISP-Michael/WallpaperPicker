@@ -58,5 +58,16 @@
         type = "app";
         program = "${picker}/bin/wallpaper-picker";
       };
+
+      devShells.${system}.default = pkgs.mkShell {
+        packages = [
+          pkgs.cargo
+          pkgs.clippy
+          pkgs.pkg-config
+          pkgs.rustc
+          pkgs.rustfmt
+          pkgs.libxkbcommon
+        ];
+      };
     };
 }
