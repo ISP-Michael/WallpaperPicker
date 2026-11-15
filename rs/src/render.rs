@@ -11,7 +11,7 @@ use crate::theme::{Color, Theme, CATEGORIES};
 use crate::ui::{Frame, Hover, Rect, UiState, ViewMode};
 use crate::wallpapers::Item;
 
-const CARD_SCALE: f32 = 2.0;
+const CARD_SCALE: f32 = 1.0;
 
 pub struct Renderer {
     pub text: TextRenderer,
@@ -47,51 +47,114 @@ impl Renderer {
         self.cards.clear();
     }
 
+    pub fn prewarm_cards(
+        &mut self,
+        width: u32,
+        height: u32,
+        ui: &UiState,
+        thumbs: &HashMap<PathBuf, Pixmap>,
+        current_image: Option<&Pixmap>,
+    ) {
+        let frame = ui.frame(width, height);
+        for (index, delta) in ui.visible_carousel() {
+            if delta != 0 {
+                continue;
+            }
+            let Some(&item_index) = ui.filtered.get(index) else {
+                continue;
+            };
+            let item = &ui.all[item_index];
+            let current = delta == 0;
+            let image = if current {
+                current_image.or_else(|| thumbs.get(&item.path))
+            } else {
+                thumbs.get(&item.path)
+            };
+            let key = CardKey {
+                path: item.path.clone(),
+                current,
+                hovered: false,
+                has_image: image.is_some(),
+                hires: current && current_image.is_some(),
+            };
+            let width = if current {
+                frame.carousel.current_w
+            } else {
+                frame.carousel.slice_w
+            };
+            self.ensure_card(
+                key,
+                image,
+                width,
+                frame.carousel.height,
+                current,
+                false,
+                frame.carousel.skew,
+                ui.theme.surface_variant,
+            );
+        }
+    }
+
+    fn ensure_card(
+        &mut self,
+        key: CardKey,
+        image: Option<&Pixmap>,
+        width: f32,
+        height: f32,
+        current: bool,
+        hovered: bool,
+        skew: f32,
+        placeholder: Color,
+    ) {
+        if self.cards.contains_key(&key) {
+            return;
+        }
+
+        let started = std::time::Instant::now();
+        let built = build_card(image, width, height, current, hovered, skew, placeholder);
+        let after_card = started.elapsed();
+        let card = if CARD_SCALE > 1.0 {
+            downsample_2x(&built)
+        } else {
+            built
+        };
+        self.cards.insert(key.clone(), card);
+        if let Some(card) = self.cards.get_mut(&key) {
+            feather_edges(card);
+        }
+        if current && std::env::var_os("WP_TRACE").is_some() {
+            eprintln!(
+                "card current: build {:.1} feather {:.1} total {:.1} ms",
+                after_card.as_secs_f64() * 1000.0,
+                (started.elapsed() - after_card).as_secs_f64() * 1000.0,
+                started.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+    }
+
     pub fn render(&mut self, width: u32, height: u32, ui: &UiState, scene: &Scene) -> Pixmap {
+        let trace = std::env::var_os("WP_TRACE").is_some();
+        let started = std::time::Instant::now();
         let mut pixmap = Pixmap::new(width, height).expect("valid surface size");
 
         let background = scene.background;
         let background_fade = scene.background_fade;
         if let Some((old, progress)) = background_fade {
-            pixmap.draw_pixmap(
-                0,
-                0,
-                old.as_ref(),
-                &PixmapPaint::default(),
-                Transform::identity(),
-                None,
-            );
+            copy_opaque(&mut pixmap, old);
             if let Some(new) = background {
-                pixmap.draw_pixmap(
-                    0,
-                    0,
-                    new.as_ref(),
-                    &PixmapPaint {
-                        opacity: progress,
-                        ..PixmapPaint::default()
-                    },
-                    Transform::identity(),
-                    None,
-                );
+                blend_opaque(&mut pixmap, new, progress);
             }
         } else {
             match background {
-                Some(background) => {
-                    pixmap.draw_pixmap(
-                        0,
-                        0,
-                        background.as_ref(),
-                        &PixmapPaint::default(),
-                        Transform::identity(),
-                        None,
-                    );
-                }
+                Some(background) => copy_opaque(&mut pixmap, background),
                 None => pixmap.fill(ui.theme.surface.to_skia()),
             }
         }
 
+        let after_bg = started.elapsed();
         let frame = ui.frame(width, height);
         self.draw_bar(&mut pixmap, &frame, ui);
+        let after_bar = started.elapsed();
 
         match ui.view {
             ViewMode::Carousel => self.draw_carousel(&mut pixmap, &frame, ui, scene),
@@ -105,12 +168,19 @@ impl Renderer {
         if let Some(message) = &ui.message {
             self.draw_toast(&mut pixmap, width, height, message);
         }
+        if trace {
+            eprintln!(
+                "render: bg {:.1} bar {:.1} total {:.1} ms",
+                after_bg.as_secs_f64() * 1000.0,
+                (after_bar - after_bg).as_secs_f64() * 1000.0,
+                started.elapsed().as_secs_f64() * 1000.0
+            );
+        }
 
         pixmap
     }
 
     pub fn build_background(
-        &self,
         thumb: Option<&Pixmap>,
         width: u32,
         height: u32,
@@ -463,30 +533,23 @@ impl Renderer {
         };
         keep.insert(key.clone());
 
-        if !self.cards.contains_key(&key) {
-            let card = build_card(
-                image,
-                rect.w,
-                rect.h,
-                current,
-                hovered,
-                frame.carousel.skew,
-                ui.theme.surface_variant,
-            );
-            self.cards.insert(key.clone(), downsample_2x(&card));
-            if let Some(card) = self.cards.get_mut(&key) {
-                feather_edges(card);
-            }
-        }
+        self.ensure_card(
+            key.clone(),
+            image,
+            rect.w,
+            rect.h,
+            current,
+            hovered,
+            frame.carousel.skew,
+            ui.theme.surface_variant,
+        );
 
         if let Some(card) = self.cards.get(&key) {
-            pixmap.draw_pixmap(
+            blit_card(
+                pixmap,
+                card,
                 rect.x.round() as i32,
                 rect.y.round() as i32,
-                card.as_ref(),
-                &PixmapPaint::default(),
-                Transform::identity(),
-                None,
             );
         }
 
@@ -766,6 +829,87 @@ fn build_card(
     pixmap
 }
 
+fn blit_card(target: &mut Pixmap, source: &Pixmap, x: i32, y: i32) {
+    let source_w = source.width() as i32;
+    let source_h = source.height() as i32;
+    let target_w = target.width() as i32;
+    let target_h = target.height() as i32;
+
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + source_w).min(target_w);
+    let y1 = (y + source_h).min(target_h);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+
+    let src = source.data();
+    let dst = target.data_mut();
+    let row_len = (x1 - x0) as usize * 4;
+
+    for row in y0..y1 {
+        let src_start = (((row - y) * source_w + (x0 - x)) * 4) as usize;
+        let dst_start = ((row * target_w + x0) * 4) as usize;
+        let source_row = &src[src_start..src_start + row_len];
+        let target_row = &mut dst[dst_start..dst_start + row_len];
+
+        for (source_pixel, target_pixel) in source_row
+            .chunks_exact(4)
+            .zip(target_row.chunks_exact_mut(4))
+        {
+            let alpha = source_pixel[3] as u32;
+            if alpha == 255 {
+                target_pixel.copy_from_slice(source_pixel);
+            } else if alpha != 0 {
+                let inverse = 255 - alpha;
+                for channel in 0..3 {
+                    target_pixel[channel] = source_pixel[channel]
+                        + ((target_pixel[channel] as u32 * inverse + 127) / 255) as u8;
+                }
+                target_pixel[3] = alpha as u8
+                    + ((target_pixel[3] as u32 * inverse + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
+fn copy_opaque(target: &mut Pixmap, source: &Pixmap) {
+    if target.width() == source.width() && target.height() == source.height() {
+        target.data_mut().copy_from_slice(source.data());
+        return;
+    }
+
+    target.draw_pixmap(
+        0,
+        0,
+        source.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        None,
+    );
+}
+
+fn blend_opaque(target: &mut Pixmap, source: &Pixmap, progress: f32) {
+    if target.width() != source.width() || target.height() != source.height() {
+        return;
+    }
+
+    let weight = (progress.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let inverse = 255 - weight;
+    let dst = target.data_mut();
+    let src = source.data();
+
+    for index in (0..dst.len()).step_by(4) {
+        for channel in 0..4 {
+            let blended = (src[index + channel] as u32 * weight
+                + dst[index + channel] as u32 * inverse
+                + 127)
+                / 255;
+            dst[index + channel] = blended as u8;
+        }
+    }
+}
+
 fn downsample_2x(source: &Pixmap) -> Pixmap {
     let width = (source.width() / 2).max(1);
     let height = (source.height() / 2).max(1);
@@ -803,43 +947,50 @@ fn feather_edges(pixmap: &mut Pixmap) {
     }
 
     let source = pixmap.data().to_vec();
-    let mut temp = source.clone();
-    let row = width as usize * 4;
+    let target = pixmap.data_mut();
 
-    // Horizontal 1-2-1 pass.
     for y in 0..height {
         for x in 0..width {
             let index = ((y * width + x) * 4) as usize;
-            for channel in 0..4 {
-                let left = if x > 0 { index - 4 + channel } else { index + channel };
-                let right = if x + 1 < width {
-                    index + 4 + channel
-                } else {
-                    index + channel
-                };
-                let sum = source[left] as u32
-                    + 2 * source[index + channel] as u32
-                    + source[right] as u32;
-                temp[index + channel] = (sum / 4) as u8;
+            let alpha = source[index + 3];
+
+            let mut near_edge = alpha != 255;
+            'neighbours: for dy in -1..=1 {
+                for dx in -1..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nx = (x + dx).clamp(0, width - 1);
+                    let ny = (y + dy).clamp(0, height - 1);
+                    let neighbour = ((ny * width + nx) * 4) as usize;
+                    if source[neighbour + 3] != 255 {
+                        near_edge = true;
+                        break 'neighbours;
+                    }
+                }
             }
-        }
-    }
 
-    // Vertical 1-2-1 pass.
-    for y in 0..height {
-        for x in 0..width {
-            let index = ((y * width + x) * 4) as usize;
+            if !near_edge {
+                continue;
+            }
+
+            let mut sums = [0u32; 4];
+            let mut total = 0u32;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let nx = (x + dx).clamp(0, width - 1);
+                    let ny = (y + dy).clamp(0, height - 1);
+                    let neighbour = ((ny * width + nx) * 4) as usize;
+                    let weight = (if dx == 0 { 2 } else { 1 }) * (if dy == 0 { 2 } else { 1 });
+                    for channel in 0..4 {
+                        sums[channel] += source[neighbour + channel] as u32 * weight;
+                    }
+                    total += weight;
+                }
+            }
+
             for channel in 0..4 {
-                let up = if y > 0 { index - row + channel } else { index + channel };
-                let down = if y + 1 < height {
-                    index + row + channel
-                } else {
-                    index + channel
-                };
-                let sum = temp[up] as u32
-                    + 2 * temp[index + channel] as u32
-                    + temp[down] as u32;
-                pixmap.data_mut()[index + channel] = (sum / 4) as u8;
+                target[index + channel] = (sums[channel] / total) as u8;
             }
         }
     }

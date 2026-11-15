@@ -21,6 +21,7 @@ pub enum Cmd {
 pub enum Msg {
     Command { cmd: Cmd, reply: Sender<String> },
     ThumbsReady,
+    Background { path: PathBuf, pixmap: tiny_skia::Pixmap },
     FullImage { path: PathBuf, image: Option<tiny_skia::Pixmap> },
 }
 

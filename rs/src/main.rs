@@ -130,6 +130,7 @@ fn render_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut query: Option<String> = None;
     let mut filter: Option<String> = None;
     let mut select: Option<usize> = None;
+    let mut bench: usize = 0;
     let mut index = 0;
 
     while index < args.len() {
@@ -162,6 +163,10 @@ fn render_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--select" => {
                 index += 1;
                 select = args.get(index).and_then(|value| value.parse().ok());
+            }
+            "--bench" => {
+                index += 1;
+                bench = args.get(index).and_then(|value| value.parse().ok()).unwrap_or(0);
             }
             other => return Err(format!("unknown render argument: {other}").into()),
         }
@@ -212,7 +217,7 @@ fn render_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let current_image = ui
         .selected_path()
         .and_then(|path| wallpapers::load_full(&path));
-    let background = renderer.build_background(current_image.as_ref(), width, height, &ui.theme);
+    let background = Renderer::build_background(current_image.as_ref(), width, height, &ui.theme);
     let scene = Scene {
         thumbs: &thumbs,
         current_image: current_image.as_ref(),
@@ -220,6 +225,22 @@ fn render_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         background_fade: None,
         card_x: None,
     };
+
+    if bench > 0 {
+        let _ = renderer.render(width, height, &ui, &scene);
+        let start = std::time::Instant::now();
+        for _ in 0..bench {
+            let _ = renderer.render(width, height, &ui, &scene);
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "{} frames, {:.2} ms/frame",
+            bench,
+            elapsed.as_secs_f64() * 1000.0 / bench as f64
+        );
+        return Ok(());
+    }
+
     let pixmap = renderer.render(width, height, &ui, &scene);
     pixmap.save_png(&out)?;
     println!("{}", out.display());

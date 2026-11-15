@@ -42,6 +42,7 @@ pub struct Daemon {
     compositor: CompositorState,
     layer_shell: LayerShell,
     shm: Shm,
+    shm_format: wl_shm::Format,
     pool: Option<SlotPool>,
     layer: Option<LayerSurface>,
     qh: QueueHandle<Self>,
@@ -63,10 +64,13 @@ pub struct Daemon {
     image_loading: HashSet<PathBuf>,
     background: Option<(PathBuf, u32, u32, Pixmap)>,
     background_fade: Option<(Instant, Pixmap)>,
+    background_building: Option<PathBuf>,
+    background_pending: Option<PathBuf>,
     card_anim: HashMap<PathBuf, CardAnimation>,
     frame_pending: bool,
     needs_redraw: bool,
     instant: bool,
+    trace: bool,
 
     shift: bool,
     wheel_accum: f64,
@@ -102,6 +106,11 @@ impl Daemon {
             CompositorState::bind(globals, qh).expect("wl_compositor is not available");
         let layer_shell = LayerShell::bind(globals, qh).expect("wlr layer shell is not available");
         let shm = Shm::bind(globals, qh).expect("wl_shm is not available");
+        let shm_format = if shm.formats().contains(&wl_shm::Format::Abgr8888) {
+            wl_shm::Format::Abgr8888
+        } else {
+            wl_shm::Format::Argb8888
+        };
 
         let mut ui = UiState::new();
         ui.reload();
@@ -113,6 +122,7 @@ impl Daemon {
             compositor,
             layer_shell,
             shm,
+            shm_format,
             pool: None,
             layer: None,
             qh: qh.clone(),
@@ -131,10 +141,13 @@ impl Daemon {
             image_loading: HashSet::new(),
             background: None,
             background_fade: None,
+            background_building: None,
+            background_pending: None,
             card_anim: HashMap::new(),
             frame_pending: false,
             needs_redraw: false,
             instant: false,
+            trace: std::env::var_os("WP_TRACE").is_some(),
             shift: false,
             wheel_accum: 0.0,
             last_wheel: Instant::now(),
@@ -154,6 +167,30 @@ impl Daemon {
                     self.schedule_redraw();
                 }
             }
+            Msg::Background { path, pixmap } => {
+                if !self.visible {
+                    self.background_building = None;
+                    return;
+                }
+                if self.background_building.as_ref() == Some(&path) {
+                    self.background_building = None;
+                }
+                if self.ui.selected_path().as_deref() == Some(path.as_path()) {
+                    let old = self.background.take();
+                    if !self.animating() && !self.instant {
+                        if let Some((_, _, _, old_pixmap)) = old {
+                            self.background_fade = Some((Instant::now(), old_pixmap));
+                        }
+                    }
+                    self.background = Some((path.clone(), self.width, self.height, pixmap));
+                    self.schedule_redraw();
+                }
+                if let Some(next) = self.background_pending.take() {
+                    if self.ui.selected_path().as_deref() == Some(next.as_path()) {
+                        self.start_background_build(next);
+                    }
+                }
+            }
             Msg::FullImage { path, image } => {
                 self.image_loading.remove(&path);
                 if !self.visible {
@@ -168,9 +205,6 @@ impl Daemon {
                         });
                     }
                     if self.ui.selected_path().as_deref() == Some(path.as_path()) {
-                        self.invalidate_background();
-                    }
-                    if self.visible {
                         self.schedule_redraw();
                     }
                 }
@@ -179,7 +213,7 @@ impl Daemon {
                 let answer = match cmd {
                     Cmd::Ping => "pong".to_string(),
                     Cmd::Status => format!(
-                        "size={}x{} visible={} view={} items={} filtered={} selected={} current={} theme={} images={}",
+                        "size={}x{} visible={} view={} items={} filtered={} selected={} current={} theme={} images={} format={:?}",
                         self.width,
                         self.height,
                         self.visible,
@@ -196,7 +230,8 @@ impl Daemon {
                             .map(|path| path.display().to_string())
                             .unwrap_or_else(|| "-".into()),
                         self.ui.theme.mode,
-                        self.images.len()
+                        self.images.len(),
+                        self.shm_format
                     ),
                     Cmd::Open => {
                         self.open();
@@ -282,6 +317,8 @@ impl Daemon {
         self.needs_redraw = false;
         self.card_anim.clear();
         self.background_fade = None;
+        self.background_building = None;
+        self.background_pending = None;
     }
 
     fn close(&mut self) {
@@ -295,6 +332,9 @@ impl Daemon {
         self.needs_redraw = false;
         self.card_anim.clear();
         self.background_fade = None;
+        self.background = None;
+        self.background_building = None;
+        self.background_pending = None;
         self.layer.take();
         self.pool = None;
         self.images.clear();
@@ -375,11 +415,23 @@ impl Daemon {
         if !self.visible || !self.configured || self.width == 0 || self.height == 0 {
             return;
         }
+        let draw_started = Instant::now();
 
         self.ensure_background();
+        self.request_full_image();
         if self.ui.view == ViewMode::Grid {
             let frame = self.ui.frame(self.width, self.height);
             self.ui.ensure_grid_visible(&frame.grid);
+        }
+        if self.ui.view == ViewMode::Carousel {
+            let current_image = self.ui.selected_path().and_then(|path| self.images.get(&path));
+            self.renderer.prewarm_cards(
+                self.width,
+                self.height,
+                &self.ui,
+                &self.thumbs,
+                current_image,
+            );
         }
         if !self.instant {
             self.start_card_animation();
@@ -433,7 +485,7 @@ impl Daemon {
         };
 
         let (buffer, canvas) = match pool
-            .create_buffer(width as i32, height as i32, stride, wl_shm::Format::Argb8888)
+            .create_buffer(width as i32, height as i32, stride, self.shm_format)
         {
             Ok(pair) => pair,
             Err(err) => {
@@ -442,11 +494,15 @@ impl Daemon {
             }
         };
 
-        for (dst, src) in canvas.chunks_exact_mut(4).zip(pixmap.data().chunks_exact(4)) {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
-            dst[3] = src[3];
+        if self.shm_format == wl_shm::Format::Abgr8888 {
+            canvas.copy_from_slice(pixmap.data());
+        } else {
+            for (dst, src) in canvas.chunks_exact_mut(4).zip(pixmap.data().chunks_exact(4)) {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = src[3];
+            }
         }
 
         let surface = layer.wl_surface();
@@ -455,6 +511,12 @@ impl Daemon {
             return;
         }
         layer.commit();
+        if self.trace {
+            eprintln!(
+                "draw {:.1} ms",
+                draw_started.elapsed().as_secs_f64() * 1000.0
+            );
+        }
     }
 
     fn draw_static(&mut self) {
@@ -592,34 +654,55 @@ impl Daemon {
             }
         }
 
-        let source = self.images.get(&path).or_else(|| self.thumbs.get(&path));
-        if self.instant {
-            self.background = None;
-        } else if let Some((_, _, _, old)) = self.background.take() {
-            self.background_fade = Some((Instant::now(), old));
+        if self.background_building.as_ref() == Some(&path) {
+            return;
         }
-        let background = self
-            .renderer
-            .build_background(source, self.width, self.height, &self.ui.theme);
-        self.background = Some((path.clone(), self.width, self.height, background));
 
-        if !self.images.contains_key(&path)
-            && !self.image_loading.contains(&path)
-            && self.image_loading.len() < 3
-            && self.image_loading.insert(path.clone())
-        {
-            let tx = self.tx.clone();
-            std::thread::spawn(move || {
-                let image = wallpapers::load_full(&path);
-                let _ = tx.send(Msg::FullImage { path, image });
-            });
+        if self.background_building.is_none() {
+            self.start_background_build(path);
+        } else {
+            self.background_pending = Some(path);
         }
     }
 
-    fn invalidate_background(&mut self) {
-        if let Some((_, _, _, old)) = self.background.take() {
-            self.background_fade = Some((Instant::now(), old));
+    fn start_background_build(&mut self, path: PathBuf) {
+        self.background_building = Some(path.clone());
+        let source = self.thumbs.get(&path).cloned();
+        let theme = self.ui.theme.clone();
+        let width = self.width;
+        let height = self.height;
+        let tx = self.tx.clone();
+
+        std::thread::spawn(move || {
+            let pixmap = Renderer::build_background(source.as_ref(), width, height, &theme);
+            let _ = tx.send(Msg::Background { path, pixmap });
+        });
+    }
+
+    fn request_full_image(&mut self) {
+        let Some(path) = self.ui.selected_path() else {
+            return;
+        };
+        if self.images.contains_key(&path)
+            || self.image_loading.contains(&path)
+            || self.image_loading.len() >= 3
+            || !self.image_loading.insert(path.clone())
+        {
+            return;
         }
+
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let image = wallpapers::load_full(&path);
+            let _ = tx.send(Msg::FullImage { path, image });
+        });
+    }
+
+    fn invalidate_background(&mut self) {
+        self.background = None;
+        self.background_fade = None;
+        self.background_building = None;
+        self.background_pending = None;
     }
 
     fn reload_items(&mut self) {
