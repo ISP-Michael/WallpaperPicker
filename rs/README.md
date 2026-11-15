@@ -24,6 +24,7 @@ pkg-config). Отдельно ставить Rust в систему не нуж�
 ./run.sh close
 ./run.sh ping
 ./run.sh status     # размер surface, вид, число обоев, текущая, тема
+./run.sh trim       # освободить кэши и кучу после работы
 ./run.sh quit       # остановить демон
 ```
 
