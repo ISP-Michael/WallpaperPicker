@@ -446,20 +446,20 @@ impl Renderer {
         } else {
             theme.on_surface.with_alpha(0.85)
         };
-        let x = button.x + (button.w - 22.0) / 2.0;
-        let y = button.y + (button.h - 22.0) / 2.0;
+        let x = button.x + (button.w - 18.0) / 2.0;
+        let y = button.y + (button.h - 18.0) / 2.0;
 
         if grid {
             for index in 0..4 {
-                let bx = x + 1.0 + (index % 2) as f32 * 12.0;
-                let by = y + 1.0 + (index / 2) as f32 * 12.0;
+                let bx = x + (index % 2) as f32 * 10.0;
+                let by = y + (index / 2) as f32 * 10.0;
                 fill_round(
                     pixmap,
                     Rect {
                         x: bx,
                         y: by,
-                        w: 9.0,
-                        h: 9.0,
+                        w: 8.0,
+                        h: 8.0,
                     },
                     2.0,
                     color,
@@ -471,11 +471,11 @@ impl Renderer {
                     pixmap,
                     Rect {
                         x: x + 1.0,
-                        y: y + 2.0 + index as f32 * 6.0,
-                        w: 20.0,
-                        h: 3.0,
+                        y: y + 1.0 + index as f32 * 5.5,
+                        w: 16.0,
+                        h: 2.5,
                     },
-                    1.5,
+                    1.25,
                     color,
                 );
             }

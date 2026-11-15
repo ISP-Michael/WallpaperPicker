@@ -419,10 +419,6 @@ impl Daemon {
 
         self.ensure_background();
         self.request_full_image();
-        if self.ui.view == ViewMode::Grid {
-            let frame = self.ui.frame(self.width, self.height);
-            self.ui.ensure_grid_visible(&frame.grid);
-        }
         if self.ui.view == ViewMode::Carousel {
             let current_image = self.ui.selected_path().and_then(|path| self.images.get(&path));
             self.renderer.prewarm_cards(
@@ -902,7 +898,7 @@ impl Daemon {
         if lower == "g" {
             self.ui.toggle_view();
             self.ui.hover = Hover::None;
-            self.schedule_redraw();
+            self.selection_changed();
             return;
         }
 
@@ -939,7 +935,7 @@ impl Daemon {
             Hover::GridButton => {
                 self.ui.toggle_view();
                 self.ui.hover = Hover::GridButton;
-                self.schedule_redraw();
+                self.selection_changed();
             }
             Hover::Refresh => self.reload_items(),
             Hover::Random => self.apply_random(),
@@ -1033,16 +1029,17 @@ impl Daemon {
             return;
         }
 
-        let (step, threshold) = if vertical120 != 0 {
-            (vertical120 as f64, 120.0)
+        let discrete = vertical120 != 0 || horizontal120 != 0;
+        let (step, threshold, cooldown) = if vertical120 != 0 {
+            (vertical120 as f64, 120.0, Duration::from_millis(90))
         } else if horizontal120 != 0 {
-            (-horizontal120 as f64, 120.0)
+            (-horizontal120 as f64, 120.0, Duration::from_millis(90))
         } else if vertical_abs.abs() >= horizontal_abs.abs() {
-            (vertical_abs, 120.0)
+            (vertical_abs, 40.0, Duration::from_millis(80))
         } else {
-            (-horizontal_abs, 120.0)
+            (-horizontal_abs, 40.0, Duration::from_millis(80))
         };
-        if step == 0.0 {
+        if !discrete && step == 0.0 {
             return;
         }
 
@@ -1050,18 +1047,20 @@ impl Daemon {
         if self.wheel_accum.abs() < threshold {
             return;
         }
-        if self.last_wheel.elapsed() < Duration::from_millis(160) {
+        if self.last_wheel.elapsed() < cooldown {
             return;
         }
 
         let direction = if self.wheel_accum > 0.0 { -1 } else { 1 };
+        self.ui.hover = Hover::None;
         if self.ui.view == ViewMode::Carousel {
             self.ui.step(direction);
             self.schedule_redraw();
         } else {
             let frame = self.ui.frame(self.width, self.height);
-            self.ui.move_grid(0, direction, frame.grid.cols);
-            self.selection_changed();
+            self.ui
+                .scroll_grid(direction, &frame.grid, self.ui.filtered.len());
+            self.schedule_redraw();
         }
 
         self.wheel_accum = 0.0;
@@ -1177,6 +1176,10 @@ impl LayerShellHandler for Daemon {
         };
         self.configured = true;
         if self.visible {
+            if self.ui.view == ViewMode::Grid {
+                let frame = self.ui.frame(self.width, self.height);
+                self.ui.ensure_grid_visible(&frame.grid);
+            }
             self.draw();
         }
     }

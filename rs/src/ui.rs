@@ -376,6 +376,13 @@ impl UiState {
         }
     }
 
+    pub fn scroll_grid(&mut self, direction: i32, grid: &GridLayout, count: usize) {
+        let total_rows = (count + grid.cols.max(1) - 1) / grid.cols.max(1);
+        let max_top = total_rows.saturating_sub(grid.rows_visible);
+        self.scroll_row = (self.scroll_row as i32 + direction)
+            .clamp(0, max_top as i32) as usize;
+    }
+
     pub fn visible_carousel(&self) -> Vec<(usize, i32)> {
         let len = self.filtered.len();
         if len == 0 {
