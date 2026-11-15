@@ -15,6 +15,7 @@ pub enum Cmd {
     Status,
     Reload,
     Apply(PathBuf),
+    Trim,
     Quit,
 }
 
@@ -44,6 +45,9 @@ pub fn parse(line: &str) -> Option<Cmd> {
     }
     if line == "reload" {
         return Some(Cmd::Reload);
+    }
+    if line == "trim" {
+        return Some(Cmd::Trim);
     }
     if line == "quit" {
         return Some(Cmd::Quit);

@@ -267,6 +267,12 @@ impl Daemon {
                         "ok".to_string()
                     }
                     Cmd::Apply(path) => self.apply(path),
+                    Cmd::Trim => {
+                        unsafe {
+                            libc::malloc_trim(0);
+                        }
+                        "ok".to_string()
+                    }
                     Cmd::Quit => {
                         let _ = reply.send("ok".into());
                         std::thread::sleep(Duration::from_millis(50));
