@@ -10,7 +10,9 @@ use smithay_client_toolkit::{
     registry_handlers,
     seat::{
         keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
-        pointer::{PointerEvent, PointerEventKind, PointerHandler},
+        pointer::{
+            cursor_shape::CursorShapeManager, PointerEvent, PointerEventKind, PointerHandler,
+        },
         Capability, SeatHandler, SeatState,
     },
     shell::{
@@ -27,6 +29,9 @@ use wayland_client::{
     globals::GlobalList,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
     Connection, QueueHandle,
+};
+use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
+    Shape, WpCursorShapeDeviceV1,
 };
 
 use crate::config;
@@ -56,6 +61,9 @@ pub struct Daemon {
 
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
+    cursor_shape: Option<CursorShapeManager>,
+    cursor_device: Option<WpCursorShapeDeviceV1>,
+    pointer_serial: Option<u32>,
 
     ui: UiState,
     renderer: Renderer,
@@ -111,6 +119,7 @@ impl Daemon {
         } else {
             wl_shm::Format::Argb8888
         };
+        let cursor_shape = CursorShapeManager::bind(globals, qh).ok();
 
         let mut ui = UiState::new();
         ui.reload();
@@ -134,6 +143,9 @@ impl Daemon {
             configured: false,
             keyboard: None,
             pointer: None,
+            cursor_shape,
+            cursor_device: None,
+            pointer_serial: None,
             ui,
             renderer: Renderer::new(),
             thumbs: HashMap::new(),
@@ -213,7 +225,7 @@ impl Daemon {
                 let answer = match cmd {
                     Cmd::Ping => "pong".to_string(),
                     Cmd::Status => format!(
-                        "size={}x{} visible={} view={} items={} filtered={} selected={} current={} theme={} images={} format={:?}",
+                        "size={}x{} visible={} view={} items={} filtered={} selected={} current={} theme={} images={} format={:?} cursor={}",
                         self.width,
                         self.height,
                         self.visible,
@@ -231,7 +243,8 @@ impl Daemon {
                             .unwrap_or_else(|| "-".into()),
                         self.ui.theme.mode,
                         self.images.len(),
-                        self.shm_format
+                        self.shm_format,
+                        self.cursor_shape.is_some()
                     ),
                     Cmd::Open => {
                         self.open();
@@ -1001,6 +1014,32 @@ impl Daemon {
         }
     }
 
+    fn update_cursor(&self) {
+        let Some(serial) = self.pointer_serial else {
+            return;
+        };
+        let Some(device) = &self.cursor_device else {
+            return;
+        };
+
+        let shape = match self.ui.hover {
+            Hover::Search => Shape::Text,
+            Hover::Label
+            | Hover::GridButton
+            | Hover::Refresh
+            | Hover::Random
+            | Hover::Theme
+            | Hover::Dot(_)
+            | Hover::Close
+            | Hover::Card(_)
+            | Hover::Tile(_)
+            | Hover::Retry => Shape::Pointer,
+            Hover::None => Shape::Default,
+        };
+
+        device.set_shape(serial, shape);
+    }
+
     fn toggle_theme(&mut self) {
         let target = if self.ui.theme.mode == "light" {
             "dark"
@@ -1059,7 +1098,7 @@ impl Daemon {
         } else {
             let frame = self.ui.frame(self.width, self.height);
             self.ui
-                .scroll_grid(direction, &frame.grid, self.ui.filtered.len());
+                .scroll_grid(-direction, &frame.grid, self.ui.filtered.len());
             self.schedule_redraw();
         }
 
@@ -1207,6 +1246,9 @@ impl SeatHandler for Daemon {
 
         if capability == Capability::Pointer && self.pointer.is_none() {
             if let Ok(pointer) = self.seat_state.get_pointer(qh, &seat) {
+                if let Some(manager) = &self.cursor_shape {
+                    self.cursor_device = Some(manager.get_shape_device(&pointer, qh));
+                }
                 self.pointer = Some(pointer);
             }
         }
@@ -1228,6 +1270,8 @@ impl SeatHandler for Daemon {
             if let Some(pointer) = self.pointer.take() {
                 pointer.release();
             }
+            self.cursor_device = None;
+            self.pointer_serial = None;
         }
     }
 
@@ -1330,16 +1374,23 @@ impl PointerHandler for Daemon {
             }
 
             match &event.kind {
+                PointerEventKind::Enter { serial } => {
+                    self.pointer_serial = Some(*serial);
+                    self.update_cursor();
+                }
+                PointerEventKind::Leave { .. } => {
+                    self.pointer_serial = None;
+                    self.on_leave();
+                }
                 PointerEventKind::Press { button, .. } if *button == 0x110 => {
                     let (x, y) = event.position;
                     self.on_click(x as f32, y as f32);
+                    self.update_cursor();
                 }
                 PointerEventKind::Motion { .. } => {
                     let (x, y) = event.position;
                     self.on_motion(x as f32, y as f32);
-                }
-                PointerEventKind::Leave { .. } => {
-                    self.on_leave();
+                    self.update_cursor();
                 }
                 PointerEventKind::Axis {
                     horizontal, vertical, ..

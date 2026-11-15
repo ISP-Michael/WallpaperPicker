@@ -70,6 +70,10 @@
   вызывается `malloc_trim(0)`. Замеры: скрыт 15,5 МБ, открыт 53,3 МБ, после
   закрытия 17,3 МБ. Noctalia целиком: 40,4 МБ, с панелью обоев 49,6 МБ.
 - QML-демон (quickshell) остановлен; `SUPER+W`/`SUPER+SHIFT+W` — Rust.
+- **Курсор:** `CursorShapeManager` (`wp_cursor_shape_v1`), Default/Pointer/Text
+  на enter/motion; курсор больше не пропадает на layer surface.
+- **Сетка:** колесо/тачпад двигает `scroll_row` в natural-направлении, не меняя
+  выбранную обоину; ensure больше не снапит прокрутку на каждом кадре.
 
 ## Риски
 - layer-shell + tiny-skia: софтверный рендер; 2× карточки кэшируются, анимации
