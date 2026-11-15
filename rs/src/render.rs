@@ -473,29 +473,21 @@ impl Renderer {
                 frame.carousel.skew,
                 ui.theme.surface_variant,
             );
-            self.cards.insert(key.clone(), card);
+            self.cards.insert(key.clone(), downsample_2x(&card));
+            if let Some(card) = self.cards.get_mut(&key) {
+                feather_edges(card);
+            }
         }
 
         if let Some(card) = self.cards.get(&key) {
-            let mut paint = Paint::default();
-            paint.shader = Pattern::new(
+            pixmap.draw_pixmap(
+                rect.x.round() as i32,
+                rect.y.round() as i32,
                 card.as_ref(),
-                SpreadMode::Pad,
-                FilterQuality::Bilinear,
-                1.0,
-                Transform::from_row(
-                    1.0 / CARD_SCALE,
-                    0.0,
-                    0.0,
-                    1.0 / CARD_SCALE,
-                    rect.x,
-                    rect.y,
-                ),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
             );
-            paint.anti_alias = true;
-            if let Some(target) = SkRect::from_xywh(rect.x, rect.y, rect.w, rect.h) {
-                pixmap.fill_rect(target, &paint, Transform::identity(), None);
-            }
         }
 
         if current {
@@ -772,6 +764,85 @@ fn build_card(
     }
 
     pixmap
+}
+
+fn downsample_2x(source: &Pixmap) -> Pixmap {
+    let width = (source.width() / 2).max(1);
+    let height = (source.height() / 2).max(1);
+    let mut target = Pixmap::new(width, height).expect("valid downsampled size");
+    let src = source.data();
+    let src_width = source.width();
+    let dst = target.data_mut();
+
+    for y in 0..height {
+        for x in 0..width {
+            let mut sums = [0u32; 4];
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let index = (((y * 2 + dy) * src_width + (x * 2 + dx)) * 4) as usize;
+                    for channel in 0..4 {
+                        sums[channel] += src[index + channel] as u32;
+                    }
+                }
+            }
+            let index = ((y * width + x) * 4) as usize;
+            for channel in 0..4 {
+                dst[index + channel] = (sums[channel] / 4) as u8;
+            }
+        }
+    }
+
+    target
+}
+
+fn feather_edges(pixmap: &mut Pixmap) {
+    let width = pixmap.width() as i32;
+    let height = pixmap.height() as i32;
+    if width < 3 || height < 3 {
+        return;
+    }
+
+    let source = pixmap.data().to_vec();
+    let mut temp = source.clone();
+    let row = width as usize * 4;
+
+    // Horizontal 1-2-1 pass.
+    for y in 0..height {
+        for x in 0..width {
+            let index = ((y * width + x) * 4) as usize;
+            for channel in 0..4 {
+                let left = if x > 0 { index - 4 + channel } else { index + channel };
+                let right = if x + 1 < width {
+                    index + 4 + channel
+                } else {
+                    index + channel
+                };
+                let sum = source[left] as u32
+                    + 2 * source[index + channel] as u32
+                    + source[right] as u32;
+                temp[index + channel] = (sum / 4) as u8;
+            }
+        }
+    }
+
+    // Vertical 1-2-1 pass.
+    for y in 0..height {
+        for x in 0..width {
+            let index = ((y * width + x) * 4) as usize;
+            for channel in 0..4 {
+                let up = if y > 0 { index - row + channel } else { index + channel };
+                let down = if y + 1 < height {
+                    index + row + channel
+                } else {
+                    index + channel
+                };
+                let sum = temp[up] as u32
+                    + 2 * temp[index + channel] as u32
+                    + temp[down] as u32;
+                pixmap.data_mut()[index + channel] = (sum / 4) as u8;
+            }
+        }
+    }
 }
 
 fn draw_cover(

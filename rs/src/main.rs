@@ -101,7 +101,16 @@ fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     let mut event_loop: calloop::EventLoop<wayland::Daemon> = calloop::EventLoop::try_new()?;
     let handle = event_loop.handle();
 
-    calloop_wayland_source::WaylandSource::new(connection, event_queue).insert(handle.clone())?;
+    let source = calloop_wayland_source::WaylandSource::new(connection, event_queue);
+    handle.insert_source(source, |_, queue, daemon| {
+        match queue.dispatch_pending(daemon) {
+            Ok(count) => Ok(count),
+            Err(err) => {
+                eprintln!("wallpaper-picker: wayland dispatch failed: {err}");
+                std::process::exit(1);
+            }
+        }
+    })?;
     handle.insert_source(rx, |event, _, daemon| {
         if let calloop::channel::Event::Msg(msg) = event {
             daemon.handle_msg(msg);

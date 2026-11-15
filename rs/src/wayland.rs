@@ -39,9 +39,11 @@ pub struct Daemon {
     registry_state: RegistryState,
     seat_state: SeatState,
     output_state: OutputState,
+    compositor: CompositorState,
+    layer_shell: LayerShell,
     shm: Shm,
-    pool: SlotPool,
-    layer: LayerSurface,
+    pool: Option<SlotPool>,
+    layer: Option<LayerSurface>,
     qh: QueueHandle<Self>,
     tx: calloop::channel::Sender<Msg>,
 
@@ -49,6 +51,7 @@ pub struct Daemon {
     height: u32,
     fallback: (u32, u32),
     visible: bool,
+    configured: bool,
 
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
@@ -62,6 +65,7 @@ pub struct Daemon {
     background_fade: Option<(Instant, Pixmap)>,
     card_anim: HashMap<PathBuf, CardAnimation>,
     frame_pending: bool,
+    needs_redraw: bool,
     instant: bool,
 
     shift: bool,
@@ -98,21 +102,6 @@ impl Daemon {
             CompositorState::bind(globals, qh).expect("wl_compositor is not available");
         let layer_shell = LayerShell::bind(globals, qh).expect("wlr layer shell is not available");
         let shm = Shm::bind(globals, qh).expect("wl_shm is not available");
-        let pool = SlotPool::new(1920 * 1080 * 4, &shm).expect("failed to create shm pool");
-
-        let surface = compositor.create_surface(qh);
-        let layer = layer_shell.create_layer_surface(
-            qh,
-            surface,
-            Layer::Overlay,
-            Some("wallpaper-picker"),
-            None,
-        );
-        layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
-        layer.set_exclusive_zone(-1);
-        layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
-        layer.set_size(0, 0);
-        layer.commit();
 
         let mut ui = UiState::new();
         ui.reload();
@@ -121,15 +110,18 @@ impl Daemon {
             registry_state: RegistryState::new(globals),
             seat_state: SeatState::new(globals, qh),
             output_state: OutputState::new(globals, qh),
+            compositor,
+            layer_shell,
             shm,
-            pool,
-            layer,
+            pool: None,
+            layer: None,
             qh: qh.clone(),
             tx,
             width: 0,
             height: 0,
             fallback: (1920, 1080),
             visible: false,
+            configured: false,
             keyboard: None,
             pointer: None,
             ui,
@@ -141,6 +133,7 @@ impl Daemon {
             background_fade: None,
             card_anim: HashMap::new(),
             frame_pending: false,
+            needs_redraw: false,
             instant: false,
             shift: false,
             wheel_accum: 0.0,
@@ -158,11 +151,14 @@ impl Daemon {
                 if self.visible {
                     self.load_thumbs();
                     self.invalidate_background();
-                    self.draw();
+                    self.schedule_redraw();
                 }
             }
             Msg::FullImage { path, image } => {
                 self.image_loading.remove(&path);
+                if !self.visible {
+                    return;
+                }
                 if let Some(image) = image {
                     self.images.insert(path.clone(), image);
                     if self.images.len() > 3 {
@@ -175,7 +171,7 @@ impl Daemon {
                         self.invalidate_background();
                     }
                     if self.visible {
-                        self.draw();
+                        self.schedule_redraw();
                     }
                 }
             }
@@ -244,21 +240,48 @@ impl Daemon {
         }
     }
 
+    fn ensure_layer(&mut self) {
+        if self.layer.is_some() {
+            return;
+        }
+
+        let surface = self.compositor.create_surface(&self.qh);
+        let layer = self.layer_shell.create_layer_surface(
+            &self.qh,
+            surface,
+            Layer::Overlay,
+            Some("wallpaper-picker"),
+            None,
+        );
+        layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+        layer.set_exclusive_zone(-1);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+        layer.set_size(0, 0);
+        layer.commit();
+        self.layer = Some(layer);
+        self.configured = false;
+    }
+
     fn open(&mut self) {
         if self.visible {
             return;
         }
 
+        self.ensure_layer();
+        if self.pool.is_none() {
+            self.pool = Some(SlotPool::new(1920 * 1080 * 4, &self.shm).expect("shm pool"));
+        }
         self.ui.reset_for_open();
         self.load_thumbs();
         self.spawn_thumbs();
         self.visible = true;
+        self.configured = false;
         self.wheel_accum = 0.0;
         self.background = None;
         self.frame_pending = false;
+        self.needs_redraw = false;
         self.card_anim.clear();
         self.background_fade = None;
-        self.draw();
     }
 
     fn close(&mut self) {
@@ -267,11 +290,19 @@ impl Daemon {
         }
 
         self.visible = false;
+        self.configured = false;
         self.frame_pending = false;
+        self.needs_redraw = false;
         self.card_anim.clear();
         self.background_fade = None;
-        self.layer.wl_surface().attach(None, 0, 0);
-        self.layer.commit();
+        self.layer.take();
+        self.pool = None;
+        self.images.clear();
+        self.thumbs.clear();
+        self.renderer.clear_cache();
+        unsafe {
+            libc::malloc_trim(0);
+        }
     }
 
     fn apply(&mut self, path: PathBuf) -> String {
@@ -285,7 +316,7 @@ impl Daemon {
             Err(err) => {
                 self.ui.message = Some(format!("Could not apply wallpaper: {err}"));
                 if self.visible {
-                    self.draw();
+                    self.schedule_redraw();
                 }
                 format!("error: {err}")
             }
@@ -341,7 +372,7 @@ impl Daemon {
     }
 
     fn draw(&mut self) {
-        if !self.visible || self.width == 0 || self.height == 0 {
+        if !self.visible || !self.configured || self.width == 0 || self.height == 0 {
             return;
         }
 
@@ -388,13 +419,20 @@ impl Daemon {
         if fade_elapsed >= Duration::from_millis(200) {
             self.background_fade = None;
         }
+        self.instant = false;
 
         if self.animating() {
             self.request_frame();
         }
 
-        let (buffer, canvas) = match self
-            .pool
+        let Some(layer) = self.layer.as_ref() else {
+            return;
+        };
+        let Some(pool) = self.pool.as_mut() else {
+            return;
+        };
+
+        let (buffer, canvas) = match pool
             .create_buffer(width as i32, height as i32, stride, wl_shm::Format::Argb8888)
         {
             Ok(pair) => pair,
@@ -411,20 +449,33 @@ impl Daemon {
             dst[3] = src[3];
         }
 
-        let surface = self.layer.wl_surface();
+        let surface = layer.wl_surface();
         surface.damage_buffer(0, 0, width as i32, height as i32);
         if buffer.attach_to(surface).is_err() {
             return;
         }
-        self.layer.commit();
+        layer.commit();
     }
 
     fn draw_static(&mut self) {
         self.card_anim.clear();
         self.background_fade = None;
         self.instant = true;
-        self.draw();
-        self.instant = false;
+        self.schedule_redraw();
+    }
+
+    fn schedule_redraw(&mut self) {
+        self.needs_redraw = true;
+        if self.visible && self.configured {
+            let was_pending = self.frame_pending;
+            self.request_frame();
+            if !was_pending {
+                if let Some(layer) = self.layer.as_ref() {
+                    layer.wl_surface().damage_buffer(0, 0, 1, 1);
+                    layer.commit();
+                }
+            }
+        }
     }
 
     fn start_card_animation(&mut self) {
@@ -518,11 +569,14 @@ impl Daemon {
     }
 
     fn request_frame(&mut self) {
-        if self.frame_pending {
+        if self.frame_pending || !self.configured {
             return;
         }
+        let Some(layer) = self.layer.as_ref() else {
+            return;
+        };
         self.frame_pending = true;
-        let surface = self.layer.wl_surface();
+        let surface = layer.wl_surface();
         surface.frame(&self.qh, FrameCallbackData(surface.clone()));
     }
 
@@ -573,7 +627,7 @@ impl Daemon {
         self.invalidate_background();
         self.load_thumbs();
         self.spawn_thumbs();
-        self.draw();
+        self.schedule_redraw();
     }
 
     fn apply_random(&mut self) {
@@ -630,7 +684,7 @@ impl Daemon {
         if event.keysym == Keysym::Down {
             self.ui.focus = Focus::List;
             self.ui.hover = Hover::None;
-            self.draw();
+            self.schedule_redraw();
             return;
         }
 
@@ -641,23 +695,23 @@ impl Daemon {
         if event.keysym == Keysym::Left {
             caret = caret.saturating_sub(1);
             self.ui.caret = caret;
-            self.draw();
+            self.schedule_redraw();
             return;
         }
         if event.keysym == Keysym::Right {
             caret = (caret + 1).min(len);
             self.ui.caret = caret;
-            self.draw();
+            self.schedule_redraw();
             return;
         }
         if event.keysym == Keysym::Home {
             self.ui.caret = 0;
-            self.draw();
+            self.schedule_redraw();
             return;
         }
         if event.keysym == Keysym::End {
             self.ui.caret = len;
-            self.draw();
+            self.schedule_redraw();
             return;
         }
         if event.keysym == Keysym::BackSpace {
@@ -725,10 +779,10 @@ impl Daemon {
         if let Some(direction) = horizontal {
             if self.shift {
                 self.ui.cycle_filter(direction);
-                self.draw();
+                self.schedule_redraw();
             } else if self.ui.view == ViewMode::Carousel {
                 self.ui.step(direction);
-                self.draw();
+                self.schedule_redraw();
             } else {
                 self.ui.move_grid(direction, 0, cols);
                 self.selection_changed();
@@ -753,7 +807,7 @@ impl Daemon {
         if lower == "/" {
             self.ui.focus = Focus::Search;
             self.ui.caret = self.ui.query.chars().count();
-            self.draw();
+            self.schedule_redraw();
             return;
         }
 
@@ -765,17 +819,17 @@ impl Daemon {
         if lower == "g" {
             self.ui.toggle_view();
             self.ui.hover = Hover::None;
-            self.draw();
+            self.schedule_redraw();
             return;
         }
 
         if self.ui.view == ViewMode::Carousel {
             if lower == "h" || lower == "р" || lower == "k" || lower == "л" {
                 self.ui.step(-1);
-                self.draw();
+                self.schedule_redraw();
             } else if lower == "l" || lower == "д" || lower == "j" || lower == "о" {
                 self.ui.step(1);
-                self.draw();
+                self.schedule_redraw();
             }
         }
     }
@@ -785,7 +839,7 @@ impl Daemon {
         if self.ui.view == ViewMode::Grid {
             self.ui.ensure_grid_visible(&frame.grid);
         }
-        self.draw();
+        self.schedule_redraw();
     }
 
     fn on_click(&mut self, x: f32, y: f32) {
@@ -797,12 +851,12 @@ impl Daemon {
         match self.ui.hit(&frame, x, y) {
             Hover::Label => {
                 self.ui.set_filter(0);
-                self.draw();
+                self.schedule_redraw();
             }
             Hover::GridButton => {
                 self.ui.toggle_view();
                 self.ui.hover = Hover::GridButton;
-                self.draw();
+                self.schedule_redraw();
             }
             Hover::Refresh => self.reload_items(),
             Hover::Random => self.apply_random(),
@@ -810,13 +864,13 @@ impl Daemon {
             Hover::Dot(index) => {
                 self.ui.set_filter(index);
                 self.ui.hover = Hover::Dot(index);
-                self.draw();
+                self.schedule_redraw();
             }
             Hover::Search => {
                 self.ui.focus = Focus::Search;
                 self.ui.caret = self.ui.query.chars().count();
                 self.ui.hover = Hover::Search;
-                self.draw();
+                self.schedule_redraw();
             }
             Hover::Close => self.close(),
             Hover::Card(index) => {
@@ -827,7 +881,7 @@ impl Daemon {
                 } else {
                     self.ui.selected = index;
                     self.ui.focus = Focus::List;
-                    self.draw();
+                    self.schedule_redraw();
                 }
             }
             Hover::Tile(index) => {
@@ -857,14 +911,14 @@ impl Daemon {
         let hover = self.ui.hit(&frame, x, y);
         if hover != self.ui.hover {
             self.ui.hover = hover;
-            self.draw();
+            self.schedule_redraw();
         }
     }
 
     fn on_leave(&mut self) {
         if self.ui.hover != Hover::None {
             self.ui.hover = Hover::None;
-            self.draw();
+            self.schedule_redraw();
         }
     }
 
@@ -888,7 +942,7 @@ impl Daemon {
             }
         }
 
-        self.draw();
+        self.schedule_redraw();
     }
 
     fn on_axis(&mut self, horizontal120: i32, horizontal_abs: f64, vertical120: i32, vertical_abs: f64) {
@@ -920,7 +974,7 @@ impl Daemon {
         let direction = if self.wheel_accum > 0.0 { -1 } else { 1 };
         if self.ui.view == ViewMode::Carousel {
             self.ui.step(direction);
-            self.draw();
+            self.schedule_redraw();
         } else {
             let frame = self.ui.frame(self.width, self.height);
             self.ui.move_grid(0, direction, frame.grid.cols);
@@ -959,7 +1013,12 @@ impl CompositorHandler for Daemon {
         _time: u32,
     ) {
         self.frame_pending = false;
-        if self.visible {
+        if !self.visible || !self.configured {
+            self.needs_redraw = false;
+            return;
+        }
+        if self.needs_redraw || self.animating() || self.instant {
+            self.needs_redraw = false;
             self.draw();
         }
     }
@@ -1008,6 +1067,11 @@ impl OutputHandler for Daemon {
 impl LayerShellHandler for Daemon {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
         self.visible = false;
+        self.configured = false;
+        self.frame_pending = false;
+        self.card_anim.clear();
+        self.background_fade = None;
+        self.layer.take();
     }
 
     fn configure(
@@ -1028,6 +1092,7 @@ impl LayerShellHandler for Daemon {
         } else {
             configure.new_size.1
         };
+        self.configured = true;
         if self.visible {
             self.draw();
         }
@@ -1094,7 +1159,12 @@ impl KeyboardHandler for Daemon {
         _: &[u32],
         _: &[Keysym],
     ) {
-        if surface == self.layer.wl_surface() {
+        if self
+            .layer
+            .as_ref()
+            .map(|layer| layer.wl_surface() == surface)
+            .unwrap_or(false)
+        {
             self.ui.message = None;
         }
     }
@@ -1164,7 +1234,12 @@ impl PointerHandler for Daemon {
         events: &[PointerEvent],
     ) {
         for event in events {
-            if &event.surface != self.layer.wl_surface() {
+            let on_our_surface = self
+                .layer
+                .as_ref()
+                .map(|layer| layer.wl_surface() == &event.surface)
+                .unwrap_or(false);
+            if !on_our_surface {
                 continue;
             }
 

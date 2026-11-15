@@ -585,6 +585,7 @@ dependencies = [
  "calloop",
  "calloop-wayland-source",
  "image",
+ "libc",
  "serde",
  "serde_json",
  "smithay-client-toolkit",
