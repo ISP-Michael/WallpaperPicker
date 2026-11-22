@@ -37,6 +37,7 @@ use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::
 use crate::config;
 use crate::ipc::{Cmd, Msg};
 use crate::render::Renderer;
+use crate::theme::Theme;
 use crate::ui::{Focus, Hover, UiState, ViewMode};
 use crate::wallpapers;
 
@@ -80,6 +81,7 @@ pub struct Daemon {
     instant: bool,
     trace: bool,
     theme_busy: bool,
+    theme_cache: HashMap<String, Theme>,
 
     shift: bool,
     wheel_accum: f64,
@@ -172,6 +174,7 @@ impl Daemon {
             instant: false,
             trace: std::env::var_os("WP_TRACE").is_some(),
             theme_busy: false,
+            theme_cache: HashMap::new(),
             shift: false,
             wheel_accum: 0.0,
             last_wheel: Instant::now(),
@@ -179,7 +182,13 @@ impl Daemon {
 
         daemon.load_thumbs();
         daemon.spawn_thumbs();
+        daemon.remember_theme();
         daemon
+    }
+
+    fn remember_theme(&mut self) {
+        let theme = self.ui.theme.clone();
+        self.theme_cache.insert(theme.mode.clone(), theme);
     }
 
     pub fn handle_msg(&mut self, msg: Msg) {
@@ -191,12 +200,15 @@ impl Daemon {
                     self.schedule_redraw();
                 }
             }
-            Msg::ThemeReady => {
+            Msg::ThemeReady { ok } => {
                 self.theme_busy = false;
-                self.ui.reload();
-                self.invalidate_background();
-                self.renderer.clear_cache();
-                self.ui.message = None;
+                if ok {
+                    self.ui.reload();
+                    self.remember_theme();
+                    self.invalidate_background();
+                    self.renderer.clear_cache();
+                    self.ui.message = None;
+                }
                 self.schedule_redraw();
             }
             Msg::Background { path, pixmap } => {
@@ -351,6 +363,7 @@ impl Daemon {
             self.pool = Some(SlotPool::new(1920 * 1080 * 4, &self.shm).expect("shm pool"));
         }
         self.ui.reset_for_open();
+        self.remember_theme();
         self.load_thumbs();
         self.spawn_thumbs();
         self.visible = true;
@@ -747,6 +760,7 @@ impl Daemon {
 
     fn reload_items(&mut self) {
         self.ui.reload();
+        self.remember_theme();
         self.invalidate_background();
         self.load_thumbs();
         self.spawn_thumbs();
@@ -1090,16 +1104,25 @@ impl Daemon {
 
         match config::set_theme_mode(target) {
             Ok(()) => {
-                // The palette file is regenerated asynchronously by Noctalia;
-                // show the target mode right away and reload when it lands.
+                self.remember_theme();
+                let immediate = self
+                    .theme_cache
+                    .get(target)
+                    .cloned()
+                    .unwrap_or_else(|| Theme::instant_mode(target, &self.ui.theme));
+
+                // Noctalia rewrites the palette ~1-1.5 s later. Switch the
+                // picker immediately, then replace the approximation with the
+                // exact wallpaper palette when the file settles.
                 self.theme_busy = true;
-                self.ui.theme.mode = target.to_string();
+                self.ui.theme = immediate;
                 self.ui.message = None;
                 self.schedule_redraw();
 
                 let tx = self.tx.clone();
                 let target = target.to_string();
                 std::thread::spawn(move || {
+                    let mut ok = false;
                     let mut last_mtime = None;
                     for _ in 0..50 {
                         std::thread::sleep(Duration::from_millis(50));
@@ -1121,14 +1144,16 @@ impl Daemon {
                         };
                         last_mtime = mtime;
                         if mode.trim() == target && touched && changed && stable {
+                            ok = true;
                             break;
                         }
                     }
-                    let _ = tx.send(Msg::ThemeReady);
+                    let _ = tx.send(Msg::ThemeReady { ok });
                 });
             }
             Err(err) => {
-                self.ui.theme = crate::theme::Theme::load();
+                self.ui.theme = Theme::load();
+                self.remember_theme();
                 self.ui.message = Some(format!("Could not switch theme: {err}"));
                 self.schedule_redraw();
             }

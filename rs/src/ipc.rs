@@ -25,7 +25,7 @@ pub enum Msg {
     ThumbsReady,
     Background { path: PathBuf, pixmap: tiny_skia::Pixmap },
     FullImage { path: PathBuf, image: Option<tiny_skia::Pixmap> },
-    ThemeReady,
+    ThemeReady { ok: bool },
 }
 
 pub fn parse(line: &str) -> Option<Cmd> {

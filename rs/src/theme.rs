@@ -180,6 +180,31 @@ impl Default for Theme {
 }
 
 impl Theme {
+    pub fn instant_mode(mode: &str, current: &Theme) -> Self {
+        let mut theme = current.clone();
+        theme.mode = mode.to_string();
+
+        if mode == "light" {
+            theme.primary = Color::hex("#0058bd", 255).unwrap_or(theme.primary);
+            theme.surface = Color::hex("#f9f9ff", 255).unwrap_or(theme.surface);
+            theme.surface_variant = Color::hex("#dee2f2", 255).unwrap_or(theme.surface_variant);
+            theme.on_surface = Color::hex("#191b22", 255).unwrap_or(theme.on_surface);
+            theme.on_surface_variant =
+                Color::hex("#43474f", 255).unwrap_or(theme.on_surface_variant);
+            theme.outline = Color::hex("#727785", 255).unwrap_or(theme.outline);
+        } else {
+            theme.primary = Color::hex("#adc6ff", 255).unwrap_or(theme.primary);
+            theme.surface = Color::hex("#11131a", 255).unwrap_or(theme.surface);
+            theme.surface_variant = Color::hex("#424753", 255).unwrap_or(theme.surface_variant);
+            theme.on_surface = Color::hex("#e1e2eb", 255).unwrap_or(theme.on_surface);
+            theme.on_surface_variant =
+                Color::hex("#c2c6d5", 255).unwrap_or(theme.on_surface_variant);
+            theme.outline = Color::hex("#8c909f", 255).unwrap_or(theme.outline);
+        }
+
+        theme
+    }
+
     pub fn load() -> Self {
         let mode = config::noctalia(&["theme-mode-get"])
             .map(|value| value.trim().to_string())
