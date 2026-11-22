@@ -24,3 +24,10 @@ case "$mode" in
     exit 2
     ;;
 esac
+
+# Noctalia rewrites the bat theme file; rebuild bat's cache so the new
+# palette is picked up by already-installed bat versions.
+if [[ "$mode" != "get" ]]; then
+  [[ -x "$HOME/.config/theme/apps.sh" ]] && "$HOME/.config/theme/apps.sh" "$mode" || true
+  command -v bat >/dev/null 2>&1 && bat cache --build >/dev/null 2>&1 || true
+fi

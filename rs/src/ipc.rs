@@ -15,6 +15,7 @@ pub enum Cmd {
     Status,
     Reload,
     Apply(PathBuf),
+    ThemeToggle,
     Trim,
     Quit,
 }
@@ -24,6 +25,7 @@ pub enum Msg {
     ThumbsReady,
     Background { path: PathBuf, pixmap: tiny_skia::Pixmap },
     FullImage { path: PathBuf, image: Option<tiny_skia::Pixmap> },
+    ThemeReady,
 }
 
 pub fn parse(line: &str) -> Option<Cmd> {
@@ -48,6 +50,9 @@ pub fn parse(line: &str) -> Option<Cmd> {
     }
     if line == "trim" {
         return Some(Cmd::Trim);
+    }
+    if line == "theme-toggle" {
+        return Some(Cmd::ThemeToggle);
     }
     if line == "quit" {
         return Some(Cmd::Quit);

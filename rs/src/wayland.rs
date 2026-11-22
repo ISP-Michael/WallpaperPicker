@@ -79,6 +79,7 @@ pub struct Daemon {
     needs_redraw: bool,
     instant: bool,
     trace: bool,
+    theme_busy: bool,
 
     shift: bool,
     wheel_accum: f64,
@@ -102,6 +103,16 @@ impl CardAnimation {
     fn running(&self, now: Instant) -> bool {
         now.duration_since(self.start).as_secs_f32() < 0.110 && (self.from - self.to).abs() > 0.1
     }
+}
+
+fn palette_surface() -> Option<String> {
+    let text = std::fs::read_to_string(config::palette_path()).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value
+        .get("dark")?
+        .get("mSurface")?
+        .as_str()
+        .map(str::to_string)
 }
 
 impl Daemon {
@@ -160,6 +171,7 @@ impl Daemon {
             needs_redraw: false,
             instant: false,
             trace: std::env::var_os("WP_TRACE").is_some(),
+            theme_busy: false,
             shift: false,
             wheel_accum: 0.0,
             last_wheel: Instant::now(),
@@ -178,6 +190,14 @@ impl Daemon {
                     self.invalidate_background();
                     self.schedule_redraw();
                 }
+            }
+            Msg::ThemeReady => {
+                self.theme_busy = false;
+                self.ui.reload();
+                self.invalidate_background();
+                self.renderer.clear_cache();
+                self.ui.message = None;
+                self.schedule_redraw();
             }
             Msg::Background { path, pixmap } => {
                 if !self.visible {
@@ -225,7 +245,7 @@ impl Daemon {
                 let answer = match cmd {
                     Cmd::Ping => "pong".to_string(),
                     Cmd::Status => format!(
-                        "size={}x{} visible={} view={} items={} filtered={} selected={} current={} theme={} images={} format={:?} cursor={}",
+                        "size={}x{} visible={} view={} items={} filtered={} selected={} current={} theme={} busy={} images={} format={:?} cursor={}",
                         self.width,
                         self.height,
                         self.visible,
@@ -242,6 +262,7 @@ impl Daemon {
                             .map(|path| path.display().to_string())
                             .unwrap_or_else(|| "-".into()),
                         self.ui.theme.mode,
+                        self.theme_busy,
                         self.images.len(),
                         self.shm_format,
                         self.cursor_shape.is_some()
@@ -267,6 +288,10 @@ impl Daemon {
                         "ok".to_string()
                     }
                     Cmd::Apply(path) => self.apply(path),
+                    Cmd::ThemeToggle => {
+                        self.toggle_theme();
+                        "ok".to_string()
+                    }
                     Cmd::Trim => {
                         unsafe {
                             libc::malloc_trim(0);
@@ -1047,26 +1072,67 @@ impl Daemon {
     }
 
     fn toggle_theme(&mut self) {
+        if self.theme_busy {
+            return;
+        }
+
         let target = if self.ui.theme.mode == "light" {
             "dark"
         } else {
             "light"
         };
 
+        let palette = config::palette_path();
+        let old_mtime = std::fs::metadata(&palette)
+            .and_then(|meta| meta.modified())
+            .ok();
+        let old_surface = palette_surface();
+
         match config::set_theme_mode(target) {
             Ok(()) => {
-                self.ui.reload();
-                self.invalidate_background();
-                self.load_thumbs();
-                self.renderer.clear_cache();
+                // The palette file is regenerated asynchronously by Noctalia;
+                // show the target mode right away and reload when it lands.
+                self.theme_busy = true;
+                self.ui.theme.mode = target.to_string();
                 self.ui.message = None;
+                self.schedule_redraw();
+
+                let tx = self.tx.clone();
+                let target = target.to_string();
+                std::thread::spawn(move || {
+                    let mut last_mtime = None;
+                    for _ in 0..50 {
+                        std::thread::sleep(Duration::from_millis(50));
+                        let mode = config::noctalia(&["theme-mode-get"]).unwrap_or_default();
+                        let mtime = std::fs::metadata(&palette)
+                            .and_then(|meta| meta.modified())
+                            .ok();
+                        let surface = palette_surface();
+                        let changed = match (&old_surface, &surface) {
+                            (Some(old), Some(new)) => old != new,
+                            (_, Some(_)) => true,
+                            _ => false,
+                        };
+                        let stable = last_mtime.is_some() && last_mtime == mtime;
+                        let touched = match (old_mtime, mtime) {
+                            (Some(old), Some(new)) => new > old,
+                            (None, Some(_)) => true,
+                            _ => false,
+                        };
+                        last_mtime = mtime;
+                        if mode.trim() == target && touched && changed && stable {
+                            break;
+                        }
+                    }
+                    let _ = tx.send(Msg::ThemeReady);
+                });
             }
             Err(err) => {
+                self.ui.theme = crate::theme::Theme::load();
                 self.ui.message = Some(format!("Could not switch theme: {err}"));
+                self.schedule_redraw();
             }
         }
-
-        self.schedule_redraw();
     }
 
     fn on_axis(&mut self, horizontal120: i32, horizontal_abs: f64, vertical120: i32, vertical_abs: f64) {

@@ -72,6 +72,10 @@
 - QML-демон (quickshell) остановлен; `SUPER+W`/`SUPER+SHIFT+W` — Rust.
 - **Курсор:** `CursorShapeManager` (`wp_cursor_shape_v1`), Default/Pointer/Text
   на enter/motion; курсор больше не пропадает на layer surface.
+- **Тема на лету:** `theme-mode-set` меняет режим сразу, а Noctalia пишет
+  `current.json` через ~1–1,5 с. Пикер показывает целевую тему в чипе, опрашивает
+  файл (mtime + изменившийся `mSurface` + стабильность) и делает `ui.reload()`
+  по `Msg::ThemeReady`; закрывать окно больше не нужно.
 - **Сетка:** колесо/тачпад двигает `scroll_row` в natural-направлении, не меняя
   выбранную обоину; ensure больше не снапит прокрутку на каждом кадре.
 
