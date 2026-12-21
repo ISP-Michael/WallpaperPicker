@@ -1,6 +1,6 @@
 [package]
 name = "wallpaper-picker"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.86"
 description = "Native Wayland wallpaper picker for Hyprland and Noctalia"

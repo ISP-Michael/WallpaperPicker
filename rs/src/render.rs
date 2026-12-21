@@ -1,3 +1,6 @@
+#![allow(clippy::too_many_arguments)]
+
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -7,9 +10,61 @@ use tiny_skia::{
 };
 
 use crate::text::{Clip, TextRenderer};
-use crate::theme::{Color, Theme, CATEGORIES};
+use crate::theme::{CATEGORIES, Color, Theme};
 use crate::ui::{Frame, Hover, Rect, UiState, ViewMode};
 use crate::wallpapers::Item;
+
+thread_local! {
+    static RENDER_SCALE: Cell<f32> = const { Cell::new(1.0) };
+}
+
+pub fn current_scale() -> f32 {
+    RENDER_SCALE.with(|cell| cell.get())
+}
+
+fn normalize_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.5, 8.0)
+    } else {
+        1.0
+    }
+}
+
+struct ScaleGuard(f32);
+
+impl ScaleGuard {
+    fn new(scale: f32) -> Self {
+        let previous = RENDER_SCALE.with(|cell| cell.replace(normalize_scale(scale)));
+        Self(previous)
+    }
+}
+
+impl Drop for ScaleGuard {
+    fn drop(&mut self) {
+        RENDER_SCALE.with(|cell| cell.set(self.0));
+    }
+}
+
+fn paint_transform() -> Transform {
+    let scale = current_scale();
+    if (scale - 1.0).abs() < 0.000_1 {
+        Transform::identity()
+    } else {
+        Transform::from_scale(scale, scale)
+    }
+}
+
+fn scale_key() -> u32 {
+    (current_scale() * 1000.0).round() as u32
+}
+
+pub fn physical_size(width: u32, height: u32, scale: f32) -> (u32, u32) {
+    let scale = normalize_scale(scale);
+    (
+        (width as f32 * scale).round().max(1.0) as u32,
+        (height as f32 * scale).round().max(1.0) as u32,
+    )
+}
 
 pub struct Renderer {
     pub text: TextRenderer,
@@ -19,7 +74,8 @@ pub struct Renderer {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct TileKey {
-    path: PathBuf,
+    id: u64,
+    scale: u32,
     w: u32,
     h: u32,
     has_image: bool,
@@ -29,7 +85,8 @@ struct TileKey {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct CardKey {
-    path: PathBuf,
+    id: u64,
+    scale: u32,
     current: bool,
     has_image: bool,
     hires: bool,
@@ -42,7 +99,7 @@ pub struct Scene<'a> {
     pub current_image: Option<&'a Pixmap>,
     pub background: Option<&'a Pixmap>,
     pub background_fade: Option<(&'a Pixmap, f32)>,
-    pub card_x: Option<&'a HashMap<PathBuf, f32>>,
+    pub card_x: Option<&'a HashMap<u64, f32>>,
 }
 
 impl Renderer {
@@ -74,10 +131,13 @@ impl Renderer {
         }
         let w = width.round().max(1.0) as u32;
         let h = height.round().max(1.0) as u32;
-        if w > 4096 || h > 4096 {
+        let scale = current_scale();
+        let pw = (w as f32 * scale).round().max(1.0) as u32;
+        let ph = (h as f32 * scale).round().max(1.0) as u32;
+        if pw > 8192 || ph > 8192 {
             return;
         }
-        let Some(mut pixmap) = Pixmap::new(w, h) else {
+        let Some(mut pixmap) = Pixmap::new(pw, ph) else {
             return;
         };
         let rect = Rect {
@@ -95,8 +155,20 @@ impl Renderer {
         let light = theme.mode == "light";
         let dim = match key.state {
             2 => 0,
-            1 => if light { 10 } else { 17 },
-            _ => if light { 34 } else { 51 },
+            1 => {
+                if light {
+                    10
+                } else {
+                    17
+                }
+            }
+            _ => {
+                if light {
+                    34
+                } else {
+                    51
+                }
+            }
         };
         if dim > 0 {
             fill_path_color(&mut pixmap, &path, SkColor::from_rgba8(0, 0, 0, dim));
@@ -124,13 +196,15 @@ impl Renderer {
             SpreadMode::Pad,
             Transform::identity(),
         ) {
-            let mut paint = Paint::default();
-            paint.shader = shader;
-            paint.anti_alias = true;
-            pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            let paint = Paint {
+                shader,
+                anti_alias: true,
+                ..Paint::default()
+            };
+            pixmap.fill_path(&path, &paint, FillRule::Winding, paint_transform(), None);
         }
 
-        let label = elide_middle(&self.text, name, rect.w - 20.0, 12.0, false);
+        let label = self.text.elide(name, rect.w - 20.0, 12.0, false);
         self.text.draw(
             &mut pixmap,
             &label,
@@ -163,10 +237,12 @@ impl Renderer {
         &mut self,
         width: u32,
         height: u32,
+        scale: f32,
         ui: &UiState,
         thumbs: &HashMap<PathBuf, Pixmap>,
         current_image: Option<&Pixmap>,
     ) {
+        let _guard = ScaleGuard::new(scale);
         let frame = ui.frame(width, height);
         for (index, delta) in ui.visible_carousel() {
             let Some(&item_index) = ui.filtered.get(index) else {
@@ -185,7 +261,8 @@ impl Renderer {
                 frame.carousel.slice_w
             };
             let key = CardKey {
-                path: item.path.clone(),
+                id: item.cache_key,
+                scale: scale_key(),
                 current,
                 has_image: image.is_some(),
                 hires: current && current_image.is_some(),
@@ -235,56 +312,94 @@ impl Renderer {
         }
     }
 
-    pub fn render(&mut self, width: u32, height: u32, ui: &UiState, scene: &Scene) -> Option<Pixmap> {
+    pub fn render_scaled(
+        &mut self,
+        width: u32,
+        height: u32,
+        scale: f32,
+        ui: &UiState,
+        scene: &Scene,
+    ) -> Option<Pixmap> {
+        let scale = normalize_scale(scale);
+        let (physical_w, physical_h) = physical_size(width, height, scale);
+        if physical_w == 0 || physical_h == 0 || physical_w > 8192 || physical_h > 8192 {
+            return None;
+        }
+        let mut pixmap = Pixmap::new(physical_w, physical_h)?;
+        if !self.draw_scaled(&mut pixmap, width, height, scale, ui, scene) {
+            return None;
+        }
+        Some(pixmap)
+    }
+
+    pub fn draw_scaled(
+        &mut self,
+        pixmap: &mut Pixmap,
+        width: u32,
+        height: u32,
+        scale: f32,
+        ui: &UiState,
+        scene: &Scene,
+    ) -> bool {
+        let scale = normalize_scale(scale);
+        let (physical_w, physical_h) = physical_size(width, height, scale);
+        if pixmap.width() != physical_w || pixmap.height() != physical_h {
+            return false;
+        }
+        let _guard = ScaleGuard::new(scale);
         let trace = std::env::var_os("WP_TRACE").is_some();
         let started = std::time::Instant::now();
-        let mut pixmap = Pixmap::new(width, height)?;
 
         let background = scene.background;
         let background_fade = scene.background_fade;
         if let Some((old, progress)) = background_fade {
-            copy_opaque(&mut pixmap, old);
+            copy_opaque(pixmap, old);
             if let Some(new) = background {
-                blend_opaque(&mut pixmap, new, progress);
+                blend_opaque(pixmap, new, progress);
             }
         } else {
             match background {
-                Some(background) => copy_opaque(&mut pixmap, background),
+                Some(background) => copy_opaque(pixmap, background),
                 None => pixmap.fill(ui.theme.surface.to_skia()),
             }
         }
 
         let after_bg = started.elapsed();
         let frame = ui.frame(width, height);
-        self.draw_bar(&mut pixmap, &frame, ui);
+        self.draw_bar(pixmap, &frame, ui);
         let after_bar = started.elapsed();
 
         if ui.filtered.is_empty() {
-            self.draw_empty(&mut pixmap, &frame, ui);
+            self.draw_empty(pixmap, &frame, ui);
         } else {
             match ui.view {
-                ViewMode::Carousel => self.draw_carousel(&mut pixmap, &frame, ui, scene),
-                ViewMode::Grid => self.draw_grid(&mut pixmap, &frame, ui, scene.thumbs),
+                ViewMode::Carousel => self.draw_carousel(pixmap, &frame, ui, scene),
+                ViewMode::Grid => self.draw_grid(pixmap, &frame, ui, scene.thumbs),
             }
         }
 
         if !ui.filtered.is_empty() {
-            self.draw_hint(&mut pixmap, ui);
+            self.draw_hint(pixmap, width as f32, height as f32, ui);
         }
-        self.draw_tooltip(&mut pixmap, &frame, ui);
+        self.draw_tooltip(pixmap, &frame, ui);
+        if ui.show_help {
+            self.draw_help(pixmap, &frame, height as f32, ui);
+        }
         if let Some(message) = &ui.message {
-            self.draw_toast(&mut pixmap, width, height, message, &ui.theme);
+            self.draw_toast(pixmap, width, height, message, &ui.theme);
         }
         if trace {
             eprintln!(
-                "render: bg {:.1} bar {:.1} total {:.1} ms",
+                "render: bg {:.1} bar {:.1} total {:.1} ms ({}x{} @{}x)",
                 after_bg.as_secs_f64() * 1000.0,
                 (after_bar - after_bg).as_secs_f64() * 1000.0,
-                started.elapsed().as_secs_f64() * 1000.0
+                started.elapsed().as_secs_f64() * 1000.0,
+                physical_w,
+                physical_h,
+                scale
             );
         }
-
-        Some(pixmap)
+        true
     }
 
     pub fn build_background(
@@ -296,6 +411,7 @@ impl Renderer {
         if width == 0 || height == 0 || width > 8192 || height > 8192 {
             return None;
         }
+        let _guard = ScaleGuard::new(1.0);
         let mut pixmap = Pixmap::new(width, height)?;
 
         match source {
@@ -339,8 +455,10 @@ impl Renderer {
                 SpreadMode::Pad,
                 Transform::identity(),
             ) {
-                let mut paint = Paint::default();
-                paint.shader = shader;
+                let paint = Paint {
+                    shader,
+                    ..Paint::default()
+                };
                 if let Some(rect) = SkRect::from_xywh(0.0, 0.0, width as f32, height as f32) {
                     pixmap.fill_rect(rect, &paint, Transform::identity(), None);
                 }
@@ -396,7 +514,13 @@ impl Renderer {
             false,
         );
 
-        self.draw_button(pixmap, bar.grid_button, ui.hover == Hover::GridButton, theme);
+        self.draw_button(
+            pixmap,
+            bar.grid_button,
+            ui.hover == Hover::GridButton,
+            ui.hover_t,
+            theme,
+        );
         self.draw_grid_icon(pixmap, bar.grid_button, ui.view == ViewMode::Grid, theme);
 
         let icon_scale = (bar.refresh.w / 30.0).clamp(0.6, 1.0);
@@ -405,7 +529,7 @@ impl Renderer {
             (bar.refresh, Hover::Refresh, "⟳"),
             (bar.random, Hover::Random, "⇄"),
         ] {
-            self.draw_button(pixmap, rect, ui.hover == hovered, theme);
+            self.draw_button(pixmap, rect, ui.hover == hovered, ui.hover_t, theme);
             let width = self.text.width(glyph, icon_size, false);
             let (_, cy) = rect.center();
             self.text.draw(
@@ -429,7 +553,11 @@ impl Renderer {
             14.0,
             theme.on_surface.with_alpha(if busy { 0.04 } else { 0.08 }),
         );
-        let theme_label = if theme.mode == "light" { "Light" } else { "Dark" };
+        let theme_label = if theme.mode == "light" {
+            "Light"
+        } else {
+            "Dark"
+        };
         let label_size = 12.0 * chip_scale;
         let theme_width = self.text.width(theme_label, label_size, false);
         let total = 8.0 * chip_scale + 5.0 * chip_scale + theme_width;
@@ -464,35 +592,42 @@ impl Renderer {
             let hovered = ui.hover == Hover::Dot(index);
             let (cx, cy) = slot.center();
             let base = slot.w.min(slot.h);
+            let hover_t = ui.hover_t.clamp(0.0, 1.0);
+            let select_t = ui.select_t.clamp(0.0, 1.0);
             let radius = if selected {
-                base * 0.48
+                base * (0.46 + 0.02 * select_t)
             } else if hovered {
-                base * 0.45
+                base * (0.40 + 0.05 * hover_t)
             } else {
                 base * 0.40
             };
             fill_circle(pixmap, cx, cy, radius, category_color(index, theme));
-            if selected || hovered {
-                let ring_radius = base * 0.5;
+            if selected {
+                let ring_radius = base * (0.50 + 0.12 * (1.0 - select_t));
                 if let Some(path) = PathBuilder::from_circle(cx, cy, ring_radius) {
-                    let ring_color = if selected {
-                        theme.on_surface.with_alpha(0.9)
-                    } else {
-                        theme.on_surface.with_alpha(0.45)
-                    };
-                    stroke_path(pixmap, &path, ring_color, if selected { 1.6 } else { 1.2 });
+                    stroke_path(
+                        pixmap,
+                        &path,
+                        theme.on_surface.with_alpha(0.9 * select_t),
+                        1.6,
+                    );
+                }
+            } else if hovered && hover_t > 0.01 {
+                let ring_radius = base * (0.50 + 0.06 * (1.0 - hover_t));
+                if let Some(path) = PathBuilder::from_circle(cx, cy, ring_radius) {
+                    stroke_path(
+                        pixmap,
+                        &path,
+                        theme.on_surface.with_alpha(0.45 * hover_t),
+                        1.2,
+                    );
                 }
             }
         }
 
         // Search
         let search_scale = (bar.search.w / 200.0).clamp(0.55, 1.0);
-        fill_round(
-            pixmap,
-            bar.search,
-            14.0,
-            theme.on_surface.with_alpha(0.08),
-        );
+        fill_round(pixmap, bar.search, 14.0, theme.on_surface.with_alpha(0.08));
         let icon_color = theme.on_surface_variant.with_alpha(0.9);
         let icon_x = bar.search.x + 17.0 * search_scale;
         let icon_y = bar.search.y + bar.search.h / 2.0;
@@ -541,10 +676,10 @@ impl Renderer {
                 if end > start {
                     let before: String = ui.query.chars().take(start).collect();
                     let upto: String = ui.query.chars().take(end).collect();
-                    let x0 = (text_x + self.text.width(&before, text_size, false) - scroll)
-                        .max(clip.x0);
-                    let x1 = (text_x + self.text.width(&upto, text_size, false) - scroll)
-                        .min(clip.x1);
+                    let x0 =
+                        (text_x + self.text.width(&before, text_size, false) - scroll).max(clip.x0);
+                    let x1 =
+                        (text_x + self.text.width(&upto, text_size, false) - scroll).min(clip.x1);
                     if x1 > x0 {
                         fill_rect_color(
                             pixmap,
@@ -604,7 +739,13 @@ impl Renderer {
         }
 
         // Close
-        self.draw_button(pixmap, bar.close, ui.hover == Hover::Close, theme);
+        self.draw_button(
+            pixmap,
+            bar.close,
+            ui.hover == Hover::Close,
+            ui.hover_t,
+            theme,
+        );
         let close_scale = (bar.close.w / 30.0).clamp(0.6, 1.0);
         let width = self.text.width("✕", 16.0 * close_scale, false);
         let (_, cy) = bar.close.center();
@@ -620,14 +761,23 @@ impl Renderer {
         );
     }
 
-    fn draw_button(&self, pixmap: &mut Pixmap, rect: Rect, hovered: bool, theme: &Theme) {
-        if hovered {
+    fn draw_button(
+        &self,
+        pixmap: &mut Pixmap,
+        rect: Rect,
+        hovered: bool,
+        hover_t: f32,
+        theme: &Theme,
+    ) {
+        if hovered && hover_t > 0.01 {
+            let t = hover_t.clamp(0.0, 1.0);
+            let radius = rect.w.min(rect.h) / 2.0 * (0.82 + 0.18 * t);
             fill_circle(
                 pixmap,
                 rect.x + rect.w / 2.0,
                 rect.y + rect.h / 2.0,
-                rect.w.min(rect.h) / 2.0,
-                theme.on_surface.with_alpha(0.12),
+                radius,
+                theme.on_surface.with_alpha(0.12 * t),
             );
         }
     }
@@ -674,13 +824,7 @@ impl Renderer {
         }
     }
 
-    fn draw_carousel(
-        &mut self,
-        pixmap: &mut Pixmap,
-        frame: &Frame,
-        ui: &UiState,
-        scene: &Scene,
-    ) {
+    fn draw_carousel(&mut self, pixmap: &mut Pixmap, frame: &Frame, ui: &UiState, scene: &Scene) {
         let cards = ui.visible_carousel();
         let mut keep = HashSet::new();
         for (index, delta) in cards.iter().rev() {
@@ -705,7 +849,7 @@ impl Renderer {
         let item = &ui.all[item_index];
         let x = scene
             .card_x
-            .and_then(|positions| positions.get(&item.path).copied())
+            .and_then(|positions| positions.get(&item.cache_key).copied())
             .unwrap_or_else(|| frame.carousel.card_x(delta));
         let rect = frame.carousel.card_rect_at(delta, x);
         let current = delta == 0;
@@ -717,7 +861,8 @@ impl Renderer {
         let hovered = !current && ui.hover == Hover::Card(index);
 
         let key = CardKey {
-            path: item.path.clone(),
+            id: item.cache_key,
+            scale: scale_key(),
             current,
             has_image: image.is_some(),
             hires: current && scene.current_image.is_some(),
@@ -737,12 +882,7 @@ impl Renderer {
         );
 
         if let Some(card) = self.cards.get(&key) {
-            blit_card(
-                pixmap,
-                card,
-                rect.x.round() as i32,
-                rect.y.round() as i32,
-            );
+            blit_card(pixmap, card, rect.x.round() as i32, rect.y.round() as i32);
         }
 
         if !current {
@@ -790,7 +930,7 @@ impl Renderer {
 
     fn draw_card_name(&self, pixmap: &mut Pixmap, item: &Item, rect: Rect, theme: &Theme) {
         let max_width = (rect.w - 100.0).max(80.0);
-        let label = elide_middle(&self.text, &item.name, max_width - 28.0, 13.0, false);
+        let label = self.text.elide(&item.name, max_width - 28.0, 13.0, false);
         let width = (self.text.width(&label, 13.0, false) + 28.0).min(max_width);
         let pill = Rect {
             x: rect.x + (rect.w - width) / 2.0,
@@ -840,11 +980,18 @@ impl Renderer {
             let is_current = ui.current.as_deref() == Some(item.path.as_path());
             let thumb = thumbs.get(&item.path);
             let key = TileKey {
-                path: item.path.clone(),
+                id: item.cache_key,
+                scale: scale_key(),
                 w: tile.w.round().max(1.0) as u32,
                 h: tile.h.round().max(1.0) as u32,
                 has_image: thumb.is_some(),
-                state: if selected { 2 } else if hovered { 1 } else { 0 },
+                state: if selected {
+                    2
+                } else if hovered {
+                    1
+                } else {
+                    0
+                },
                 current: is_current,
             };
             keep_tiles.insert(key.clone());
@@ -892,7 +1039,7 @@ impl Renderer {
             true,
         );
 
-        let detail_label = elide_middle(&self.text, &detail, frame.width - 120.0, 12.0, false);
+        let detail_label = self.text.elide(&detail, frame.width - 120.0, 12.0, false);
         let detail_width = self.text.width(&detail_label, 12.0, false);
         self.text.draw(
             pixmap,
@@ -939,9 +1086,7 @@ impl Renderer {
         );
     }
 
-    fn draw_hint(&self, pixmap: &mut Pixmap, ui: &UiState) {
-        let width = pixmap.width() as f32;
-        let height = pixmap.height() as f32;
+    fn draw_hint(&self, pixmap: &mut Pixmap, width: f32, height: f32, ui: &UiState) {
         if width < 720.0 {
             return;
         }
@@ -949,7 +1094,7 @@ impl Renderer {
             "Loading previews…".to_string()
         } else {
             format!(
-                "{} / {} · ←/→ select · Enter apply · / search · G grid · R random · Esc close",
+                "{} / {} · ←/→ select · Enter apply · / search · G grid · R random · ? help · Esc close",
                 ui.selected + 1,
                 ui.filtered.len()
             )
@@ -1019,22 +1164,95 @@ impl Renderer {
             w: text_width + 20.0,
             h: 22.0,
         };
-        fill_round(pixmap, rect, 11.0, ui.theme.surface.with_alpha(0.96));
+        let t = ui.hover_t.clamp(0.0, 1.0);
+        if t <= 0.02 {
+            return;
+        }
+        fill_round(pixmap, rect, 11.0, ui.theme.surface.with_alpha(0.96 * t));
         self.text.draw(
             pixmap,
             label,
             rect.x + 10.0,
             rect.y + 15.0,
             11.0,
-            ui.theme.on_surface,
+            ui.theme.on_surface.with_alpha(0.95 * t),
             None,
             false,
         );
     }
 
-    fn draw_toast(&self, pixmap: &mut Pixmap, width: u32, height: u32, message: &str, theme: &Theme) {
+    fn draw_help(&self, pixmap: &mut Pixmap, frame: &Frame, height: f32, ui: &UiState) {
+        let width = 560.0f32.min(frame.width - 32.0).max(280.0);
+        let rows = [
+            "←/→ · h/j/k/l — move",
+            "Enter — apply wallpaper",
+            "/ — search (Ctrl+A/C/X/V, Ctrl+Backspace, click)",
+            "G — grid / carousel · R — random preview",
+            "PgUp/PgDn · Home/End — navigate",
+            "Shift+←/→ — colour filter (carousel)",
+            "r · g · / · ? — work on any layout",
+            "Esc — close overlay / clear search / close",
+        ];
+        let panel_h = 64.0 + rows.len() as f32 * 27.0;
+        let rect = Rect {
+            x: (frame.width - width) / 2.0,
+            y: (height - panel_h) / 2.0,
+            w: width,
+            h: panel_h,
+        };
+        fill_round(pixmap, rect, 16.0, ui.theme.surface.with_alpha(0.97));
+        if let Some(sk) = SkRect::from_xywh(rect.x + 0.5, rect.y + 0.5, rect.w - 1.0, rect.h - 1.0)
+        {
+            stroke_path(
+                pixmap,
+                &PathBuilder::from_rect(sk),
+                ui.theme.outline.with_alpha(0.5),
+                1.0,
+            );
+        }
+        let title = "Shortcuts";
+        let title_w = self.text.width(title, 16.0, true);
+        self.text.draw(
+            pixmap,
+            title,
+            rect.x + (rect.w - title_w) / 2.0,
+            rect.y + 32.0,
+            16.0,
+            ui.theme.on_surface,
+            None,
+            true,
+        );
+        let max_text = rect.w - 48.0;
+        for (index, row) in rows.iter().enumerate() {
+            let label = self.text.elide(row, max_text, 13.0, false);
+            self.text.draw(
+                pixmap,
+                &label,
+                rect.x + 24.0,
+                rect.y + 66.0 + index as f32 * 27.0,
+                13.0,
+                ui.theme.on_surface_variant,
+                Some(Clip {
+                    x0: rect.x + 16.0,
+                    y0: rect.y,
+                    x1: rect.right() - 16.0,
+                    y1: rect.bottom(),
+                }),
+                false,
+            );
+        }
+    }
+
+    fn draw_toast(
+        &self,
+        pixmap: &mut Pixmap,
+        width: u32,
+        height: u32,
+        message: &str,
+        theme: &Theme,
+    ) {
         let max_text = (width as f32 - 160.0).max(20.0);
-        let text = elide_middle(&self.text, message, max_text, 12.0, false);
+        let text = self.text.elide(message, max_text, 12.0, false);
         let text_width = self.text.width(&text, 12.0, false);
         let box_w = (text_width + 40.0).min((width as f32 - 80.0).max(40.0));
         let rect = Rect {
@@ -1084,12 +1302,16 @@ fn build_card(
     skew: f32,
     placeholder: Color,
 ) -> Option<Pixmap> {
+    let scale = current_scale();
     let scaled_w = width.round().max(1.0) as u32;
     let scaled_h = height.round().max(1.0) as u32;
-    if scaled_w > 8192 || scaled_h > 8192 {
+    let pw = (scaled_w as f32 * scale).round().max(1.0) as u32;
+    let ph = (scaled_h as f32 * scale).round().max(1.0) as u32;
+    if pw > 8192 || ph > 8192 {
         return None;
     }
-    let mut pixmap = Pixmap::new(scaled_w, scaled_h)?;
+    let _guard = ScaleGuard::new(scale);
+    let mut pixmap = Pixmap::new(pw, ph)?;
     let rect = Rect {
         x: 0.0,
         y: 0.0,
@@ -1110,13 +1332,10 @@ fn blit_card(target: &mut Pixmap, source: &Pixmap, x: i32, y: i32) {
     blit_card_clipped(target, source, x, y, None);
 }
 
-fn blit_card_clipped(
-    target: &mut Pixmap,
-    source: &Pixmap,
-    x: i32,
-    y: i32,
-    clip: Option<Rect>,
-) {
+fn blit_card_clipped(target: &mut Pixmap, source: &Pixmap, x: i32, y: i32, clip: Option<Rect>) {
+    let scale = current_scale();
+    let x = (x as f32 * scale).round() as i32;
+    let y = (y as f32 * scale).round() as i32;
     let source_w = source.width() as i32;
     let source_h = source.height() as i32;
     let target_w = target.width() as i32;
@@ -1127,10 +1346,10 @@ fn blit_card_clipped(
     let mut x1 = (x + source_w).min(target_w);
     let mut y1 = (y + source_h).min(target_h);
     if let Some(clip) = clip {
-        x0 = x0.max(clip.x.floor() as i32);
-        y0 = y0.max(clip.y.floor() as i32);
-        x1 = x1.min(clip.right().ceil() as i32);
-        y1 = y1.min(clip.bottom().ceil() as i32);
+        x0 = x0.max((clip.x * scale).floor() as i32);
+        y0 = y0.max((clip.y * scale).floor() as i32);
+        x1 = x1.min((clip.right() * scale).ceil() as i32);
+        y1 = y1.min((clip.bottom() * scale).ceil() as i32);
     }
     if x1 <= x0 || y1 <= y0 {
         return;
@@ -1140,29 +1359,122 @@ fn blit_card_clipped(
     let dst = target.data_mut();
     let row_len = (x1 - x0) as usize * 4;
 
+    let pixels = row_len / 4;
     for row in y0..y1 {
         let src_start = (((row - y) * source_w + (x0 - x)) * 4) as usize;
         let dst_start = ((row * target_w + x0) * 4) as usize;
         let source_row = &src[src_start..src_start + row_len];
         let target_row = &mut dst[dst_start..dst_start + row_len];
-
-        for (source_pixel, target_pixel) in source_row
-            .chunks_exact(4)
-            .zip(target_row.chunks_exact_mut(4))
-        {
-            let alpha = source_pixel[3] as u32;
+        let mut i = 0usize;
+        while i < pixels {
+            let alpha = source_row[i * 4 + 3];
             if alpha == 255 {
-                target_pixel.copy_from_slice(source_pixel);
-            } else if alpha != 0 {
-                let inverse = 255 - alpha;
-                for channel in 0..3 {
-                    target_pixel[channel] = source_pixel[channel]
-                        + ((target_pixel[channel] as u32 * inverse + 127) / 255) as u8;
+                let start = i;
+                while i < pixels && source_row[i * 4 + 3] == 255 {
+                    i += 1;
                 }
-                target_pixel[3] = alpha as u8
-                    + ((target_pixel[3] as u32 * inverse + 127) / 255) as u8;
+                target_row[start * 4..i * 4].copy_from_slice(&source_row[start * 4..i * 4]);
+            } else if alpha != 0 {
+                let inverse = 255 - u32::from(alpha);
+                for channel in 0..3 {
+                    target_row[i * 4 + channel] = source_row[i * 4 + channel].saturating_add(
+                        ((u32::from(target_row[i * 4 + channel]) * inverse + 127) / 255) as u8,
+                    );
+                }
+                target_row[i * 4 + 3] = alpha.saturating_add(
+                    ((u32::from(target_row[i * 4 + 3]) * inverse + 127) / 255) as u8,
+                );
+                i += 1;
+            } else {
+                i += 1;
             }
         }
+    }
+}
+
+pub fn swizzle_argb(dst: &mut [u8], src: &[u8]) {
+    let len = dst.len().min(src.len()) & !3;
+    if len == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            unsafe {
+                swizzle_argb_avx2(dst.as_mut_ptr(), src.as_ptr(), len);
+            }
+            return;
+        }
+        unsafe {
+            swizzle_argb_sse2(dst.as_mut_ptr(), src.as_ptr(), len);
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    swizzle_argb_scalar(dst, src, len);
+}
+
+fn swizzle_argb_scalar(dst: &mut [u8], src: &[u8], len: usize) {
+    for (d, s) in dst[..len]
+        .chunks_exact_mut(4)
+        .zip(src[..len].chunks_exact(4))
+    {
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = s[3];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_op_in_unsafe_fn)]
+#[target_feature(enable = "sse2")]
+unsafe fn swizzle_argb_sse2(dst: *mut u8, src: *const u8, len: usize) {
+    use std::arch::x86_64::*;
+    let keep = _mm_set1_epi32(0xFF00_FF00u32 as i32);
+    let byte0 = _mm_set1_epi32(0x0000_00FF);
+    let byte2 = _mm_set1_epi32(0x00FF_0000u32 as i32);
+    let mut offset = 0usize;
+    while offset + 16 <= len {
+        let x = _mm_loadu_si128(src.add(offset) as *const __m128i);
+        let k = _mm_and_si128(x, keep);
+        let b0 = _mm_slli_epi32(_mm_and_si128(x, byte0), 16);
+        let b2 = _mm_srli_epi32(_mm_and_si128(x, byte2), 16);
+        let out = _mm_or_si128(k, _mm_or_si128(b0, b2));
+        _mm_storeu_si128(dst.add(offset) as *mut __m128i, out);
+        offset += 16;
+    }
+    if offset < len {
+        swizzle_argb_scalar(
+            std::slice::from_raw_parts_mut(dst.add(offset), len - offset),
+            std::slice::from_raw_parts(src.add(offset), len - offset),
+            len - offset,
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_op_in_unsafe_fn)]
+#[target_feature(enable = "avx2")]
+unsafe fn swizzle_argb_avx2(dst: *mut u8, src: *const u8, len: usize) {
+    use std::arch::x86_64::*;
+    let shuffle = _mm256_setr_epi8(
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11,
+        14, 13, 12, 15,
+    );
+    let mut offset = 0usize;
+    while offset + 32 <= len {
+        let x = _mm256_loadu_si256(src.add(offset) as *const __m256i);
+        let out = _mm256_shuffle_epi8(x, shuffle);
+        _mm256_storeu_si256(dst.add(offset) as *mut __m256i, out);
+        offset += 32;
+    }
+    if offset < len {
+        swizzle_argb_scalar(
+            std::slice::from_raw_parts_mut(dst.add(offset), len - offset),
+            std::slice::from_raw_parts(src.add(offset), len - offset),
+            len - offset,
+        );
     }
 }
 
@@ -1188,17 +1500,25 @@ fn blend_opaque(target: &mut Pixmap, source: &Pixmap, progress: f32) {
     }
 
     let weight = (progress.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let inverse = 255 - weight;
+    if weight == 0 {
+        return;
+    }
     let dst = target.data_mut();
     let src = source.data();
-
-    for index in (0..dst.len()).step_by(4) {
+    if weight >= 255 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let inverse = 255 - weight;
+    let weight = weight as u16;
+    let inverse = inverse as u16;
+    // Vectorizable u16 path: src*w + dst*(255-w) <= 65025; exact /255.
+    for (target_pixel, source_pixel) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
         for channel in 0..4 {
-            let blended = (src[index + channel] as u32 * weight
-                + dst[index + channel] as u32 * inverse
-                + 127)
-                / 255;
-            dst[index + channel] = blended as u8;
+            let value = u16::from(source_pixel[channel]) * weight
+                + u16::from(target_pixel[channel]) * inverse
+                + 127;
+            target_pixel[channel] = ((value + 1 + (value >> 8)) >> 8) as u8;
         }
     }
 }
@@ -1211,7 +1531,11 @@ fn feather_edges(pixmap: &mut Pixmap) {
     }
     let w = width as usize;
     let h = height as usize;
-    let alpha: Vec<u8> = pixmap.data().chunks_exact(4).map(|pixel| pixel[3]).collect();
+    let alpha: Vec<u8> = pixmap
+        .data()
+        .chunks_exact(4)
+        .map(|pixel| pixel[3])
+        .collect();
     if !alpha.iter().any(|&value| value > 0 && value < 255) {
         return;
     }
@@ -1286,23 +1610,25 @@ fn draw_cover(
     let x = rect.x + (rect.w - draw_w) / 2.0;
     let y = rect.y + (rect.h - draw_h) / 2.0;
 
-    let mut paint = Paint::default();
-    paint.shader = Pattern::new(
-        image.as_ref(),
-        SpreadMode::Pad,
-        FilterQuality::Bilinear,
-        1.0,
-        Transform::from_row(scale, 0.0, 0.0, scale, x, y),
-    );
-    paint.anti_alias = true;
+    let paint = Paint {
+        shader: Pattern::new(
+            image.as_ref(),
+            SpreadMode::Pad,
+            FilterQuality::Bilinear,
+            1.0,
+            Transform::from_row(scale, 0.0, 0.0, scale, x, y),
+        ),
+        anti_alias: true,
+        ..Paint::default()
+    };
 
     match clip {
         Some(path) => {
-            pixmap.fill_path(path, &paint, FillRule::Winding, Transform::identity(), mask);
+            pixmap.fill_path(path, &paint, FillRule::Winding, paint_transform(), mask);
         }
         None => {
             if let Some(target) = SkRect::from_xywh(rect.x, rect.y, rect.w, rect.h) {
-                pixmap.fill_rect(target, &paint, Transform::identity(), mask);
+                pixmap.fill_rect(target, &paint, paint_transform(), mask);
             }
         }
     }
@@ -1321,11 +1647,32 @@ pub fn round_rect(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Path {
     let mut builder = PathBuilder::new();
     builder.move_to(x + radius, y);
     builder.line_to(x + w - radius, y);
-    builder.cubic_to(x + w - radius + k, y, x + w, y + radius - k, x + w, y + radius);
+    builder.cubic_to(
+        x + w - radius + k,
+        y,
+        x + w,
+        y + radius - k,
+        x + w,
+        y + radius,
+    );
     builder.line_to(x + w, y + h - radius);
-    builder.cubic_to(x + w, y + h - radius + k, x + w - radius + k, y + h, x + w - radius, y + h);
+    builder.cubic_to(
+        x + w,
+        y + h - radius + k,
+        x + w - radius + k,
+        y + h,
+        x + w - radius,
+        y + h,
+    );
     builder.line_to(x + radius, y + h);
-    builder.cubic_to(x + radius - k, y + h, x, y + h - radius + k, x, y + h - radius);
+    builder.cubic_to(
+        x + radius - k,
+        y + h,
+        x,
+        y + h - radius + k,
+        x,
+        y + h - radius,
+    );
     builder.line_to(x, y + radius);
     builder.cubic_to(x, y + radius - k, x + radius - k, y, x + radius, y);
     builder.close();
@@ -1333,10 +1680,26 @@ pub fn round_rect(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Path {
 }
 
 pub fn card_path(rect: &Rect, skew: f32, radius: f32) -> Path {
-    let w = if rect.w.is_finite() && rect.w > 0.0 { rect.w } else { 1.0 };
-    let h = if rect.h.is_finite() && rect.h > 0.0 { rect.h } else { 1.0 };
-    let sk = if skew.is_finite() { skew.abs().min(w - 1.0).max(0.0) } else { 0.0 };
-    let radius = if radius.is_finite() { radius.max(0.0) } else { 0.0 };
+    let w = if rect.w.is_finite() && rect.w > 0.0 {
+        rect.w
+    } else {
+        1.0
+    };
+    let h = if rect.h.is_finite() && rect.h > 0.0 {
+        rect.h
+    } else {
+        1.0
+    };
+    let sk = if skew.is_finite() {
+        skew.abs().min(w - 1.0).max(0.0)
+    } else {
+        0.0
+    };
+    let radius = if radius.is_finite() {
+        radius.max(0.0)
+    } else {
+        0.0
+    };
 
     let (top_left, top_right, bot_right, bot_left) = if skew >= 0.0 {
         (sk, w, w - sk, 0.0)
@@ -1383,13 +1746,7 @@ pub fn fill_round(pixmap: &mut Pixmap, rect: Rect, radius: f32, color: Color) {
     fill_path_color(pixmap, &path, color.to_skia());
 }
 
-pub fn fill_circle(
-    pixmap: &mut Pixmap,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    color: impl Into<SkColor>,
-) {
+pub fn fill_circle(pixmap: &mut Pixmap, cx: f32, cy: f32, radius: f32, color: impl Into<SkColor>) {
     if let Some(path) = PathBuilder::from_circle(cx, cy, radius) {
         fill_path_color(pixmap, &path, color.into());
     }
@@ -1403,7 +1760,7 @@ fn fill_rect_color(pixmap: &mut Pixmap, rect: Rect, color: Color) {
     let mut paint = Paint::default();
     paint.set_color(color.to_skia());
     if let Some(target) = SkRect::from_xywh(rect.x, rect.y, rect.w, rect.h) {
-        pixmap.fill_rect(target, &paint, Transform::identity(), None);
+        pixmap.fill_rect(target, &paint, paint_transform(), None);
     }
 }
 
@@ -1411,7 +1768,7 @@ fn fill_path_color_masked(pixmap: &mut Pixmap, path: &Path, color: SkColor, mask
     let mut paint = Paint::default();
     paint.set_color(color);
     paint.anti_alias = true;
-    pixmap.fill_path(path, &paint, FillRule::Winding, Transform::identity(), mask);
+    pixmap.fill_path(path, &paint, FillRule::Winding, paint_transform(), mask);
 }
 
 pub fn stroke_path(pixmap: &mut Pixmap, path: &Path, color: Color, width: f32) {
@@ -1422,10 +1779,10 @@ pub fn stroke_path(pixmap: &mut Pixmap, path: &Path, color: Color, width: f32) {
         width,
         ..Stroke::default()
     };
-    pixmap.stroke_path(path, &paint, &stroke, Transform::identity(), None);
+    pixmap.stroke_path(path, &paint, &stroke, paint_transform(), None);
 }
 
-fn elide_middle_with<F>(value: &str, max_width: f32, measure: F) -> String
+pub(crate) fn elide_middle_with<F>(value: &str, max_width: f32, measure: F) -> String
 where
     F: Fn(&str) -> f32,
 {
@@ -1446,7 +1803,7 @@ where
     }
     let candidate = |keep: usize| -> String {
         let keep = keep.min(len);
-        let left_count = (keep + 1) / 2;
+        let left_count = keep.div_ceil(2);
         let right_count = keep - left_count;
         let mut out: String = chars[..left_count].iter().collect();
         out.push('…');
@@ -1459,7 +1816,7 @@ where
     let mut low = 0usize;
     let mut high = len;
     while low < high {
-        let mid = (low + high + 1) / 2;
+        let mid = (low + high).div_ceil(2);
         if measure(&candidate(mid)) <= max_width {
             low = mid;
         } else {
@@ -1473,16 +1830,6 @@ where
     }
 }
 
-fn elide_middle(
-    text: &TextRenderer,
-    value: &str,
-    max_width: f32,
-    size: f32,
-    bold: bool,
-) -> String {
-    elide_middle_with(value, max_width, |candidate| text.width(candidate, size, bold))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1490,9 +1837,18 @@ mod tests {
     #[test]
     fn elide_terminates_on_narrow_widths() {
         let measure = |s: &str| s.chars().count() as f32 * 10.0;
-        assert_eq!(elide_middle_with("abcdefghijklmnopqrstuvwxyz", 5.0, measure), "…");
-        assert_eq!(elide_middle_with("abcdefghijklmnopqrstuvwxyz", -10.0, measure), "");
-        assert_eq!(elide_middle_with("abcdefghijklmnopqrstuvwxyz", 0.0, measure), "");
+        assert_eq!(
+            elide_middle_with("abcdefghijklmnopqrstuvwxyz", 5.0, measure),
+            "…"
+        );
+        assert_eq!(
+            elide_middle_with("abcdefghijklmnopqrstuvwxyz", -10.0, measure),
+            ""
+        );
+        assert_eq!(
+            elide_middle_with("abcdefghijklmnopqrstuvwxyz", 0.0, measure),
+            ""
+        );
         let out = elide_middle_with("abcdefghijklmnopqrstuvwxyz", 100.0, measure);
         assert!(measure(&out) <= 100.0);
         assert!(out.starts_with('a'));
@@ -1504,5 +1860,220 @@ mod tests {
     fn elide_short_value_fits() {
         let measure = |s: &str| s.chars().count() as f32 * 10.0;
         assert_eq!(elide_middle_with("cat", 50.0, measure), "cat");
+    }
+
+    #[test]
+    fn elide_fuzz_no_panic() {
+        let alphabet: Vec<char> = "abcXYZ0123 …привет🎨/\\n".chars().collect();
+        let measure = |s: &str| s.chars().count() as f32 * 7.0;
+        let mut seed = 0x1234_5678u64;
+        for _ in 0..500 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let len = (seed >> 33) as usize % 80;
+            let mut value = String::new();
+            for _ in 0..len {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let index = (seed >> 33) as usize % alphabet.len();
+                value.push(alphabet[index]);
+            }
+            let width = ((seed >> 17) % 250) as f32;
+            let out = elide_middle_with(&value, width, measure);
+            if width <= 0.0 {
+                assert!(out.is_empty());
+            } else if width < measure("…") {
+                assert_eq!(out, "…");
+            } else if measure(&value) > width {
+                assert!(measure(&out) <= width, "out={out:?} width={width}");
+            }
+        }
+    }
+
+    #[test]
+    fn swizzle_matches_scalar_for_all_tails() {
+        let mut src = vec![0u8; 4096];
+        for (index, byte) in src.iter_mut().enumerate() {
+            *byte = (index * 37 + 11) as u8;
+        }
+        for pixels in [
+            0usize, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 31, 32, 33, 100, 513,
+        ] {
+            let len = pixels * 4;
+            let mut dst = vec![0u8; len];
+            swizzle_argb(&mut dst, &src[..len]);
+            for pixel in 0..pixels {
+                let s = &src[pixel * 4..pixel * 4 + 4];
+                let d = &dst[pixel * 4..pixel * 4 + 4];
+                assert_eq!(
+                    [d[0], d[1], d[2], d[3]],
+                    [s[2], s[1], s[0], s[3]],
+                    "pixel {pixel} of {pixels}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn blend_opaque_matches_reference() {
+        let mut target = Pixmap::new(4, 4).unwrap();
+        let mut source = Pixmap::new(4, 4).unwrap();
+        for (i, (d, s)) in target
+            .data_mut()
+            .chunks_exact_mut(4)
+            .zip(source.data_mut().chunks_exact_mut(4))
+            .enumerate()
+        {
+            d.copy_from_slice(&[(i * 11) as u8, 200, 5, 255]);
+            s.copy_from_slice(&[255, (i * 23) as u8, 100, 255]);
+        }
+        let original = target.data().to_vec();
+        let source_bytes = source.data().to_vec();
+        blend_opaque(&mut target, &source, 0.5);
+        for (i, (d, o)) in target
+            .data()
+            .chunks_exact(4)
+            .zip(original.chunks_exact(4))
+            .enumerate()
+        {
+            for channel in 0..4 {
+                let expected = (u32::from(source_bytes[i * 4 + channel]) * 128
+                    + u32::from(o[channel]) * 127
+                    + 127)
+                    / 255;
+                assert_eq!(d[channel], expected as u8, "pixel {i} channel {channel}");
+            }
+        }
+    }
+
+    fn golden_ui(view: ViewMode) -> UiState {
+        let mut ui = UiState::new();
+        ui.theme = Theme::fallback("dark");
+        ui.wallpaper_dir = "/tmp/wallpapers".to_string();
+        ui.all = (0..6)
+            .map(|i| Item {
+                path: PathBuf::from(format!("/tmp/wallpapers/{i:02}-sample.png")),
+                name: format!("{i:02}-sample.png"),
+                sort_key: format!("{i:02}-sample.png"),
+                thumb: PathBuf::from(format!("/tmp/thumbs/{i:02}.jpg")),
+                cache_key: 100 + i as u64,
+                category: (i % 9) + 1,
+                classified: true,
+            })
+            .collect();
+        let current = ui.all[2].path.clone();
+        ui.current = Some(current.clone());
+        ui.view = view;
+        ui.rebuild(Some(current));
+        ui.selected = 2;
+        ui.remember_selection();
+        ui
+    }
+
+    fn golden_scene<'a>(thumbs: &'a HashMap<PathBuf, Pixmap>) -> Scene<'a> {
+        Scene {
+            thumbs,
+            current_image: None,
+            background: None,
+            background_fade: None,
+            card_x: None,
+        }
+    }
+
+    fn check_golden(view: ViewMode, name: &str) {
+        let mut renderer = Renderer::new();
+        if !renderer.text.font_ok() {
+            eprintln!("golden {name}: skipped (DejaVu Sans not available)");
+            return;
+        }
+        let ui = golden_ui(view);
+        let thumbs = HashMap::new();
+        let scene = golden_scene(&thumbs);
+        let pixmap = renderer.render_scaled(640, 360, 1.0, &ui, &scene).unwrap();
+        assert_eq!((pixmap.width(), pixmap.height()), (640, 360));
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/golden")
+            .join(name);
+        if std::env::var_os("WP_BLESS_GOLDEN").is_some() {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            pixmap.save_png(&path).unwrap();
+            return;
+        }
+        let bytes = std::fs::read(&path)
+            .unwrap_or_else(|err| panic!("missing golden {}: {err}", path.display()));
+        let decoded = image::load_from_memory(&bytes).unwrap().to_rgba8();
+        assert_eq!(decoded.as_raw().as_slice(), pixmap.data());
+    }
+
+    #[test]
+    fn golden_carousel() {
+        check_golden(ViewMode::Carousel, "carousel-dark-640x360.png");
+    }
+
+    #[test]
+    fn golden_grid() {
+        check_golden(ViewMode::Grid, "grid-dark-640x360.png");
+    }
+
+    #[test]
+    fn render_scale_doubles_canvas() {
+        let mut renderer = Renderer::new();
+        let ui = golden_ui(ViewMode::Carousel);
+        let thumbs = HashMap::new();
+        let scene = golden_scene(&thumbs);
+        let small = renderer.render_scaled(320, 180, 1.0, &ui, &scene).unwrap();
+        let large = renderer.render_scaled(320, 180, 2.0, &ui, &scene).unwrap();
+        assert_eq!((small.width(), small.height()), (320, 180));
+        assert_eq!((large.width(), large.height()), (640, 360));
+        assert!(large.data().iter().any(|&byte| byte != 0));
+    }
+
+    fn process_rss_mb() -> Option<f64> {
+        let text = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                let kb: f64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb / 1024.0);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn render_memory_budget() {
+        let mut renderer = Renderer::new();
+        let ui = golden_ui(ViewMode::Grid);
+        let thumbs = HashMap::new();
+        let scene = golden_scene(&thumbs);
+        for _ in 0..6 {
+            let _ = renderer.render_scaled(960, 540, 1.0, &ui, &scene).unwrap();
+        }
+        if let Some(rss_mb) = process_rss_mb() {
+            let budget = if cfg!(debug_assertions) { 400.0 } else { 200.0 };
+            assert!(
+                rss_mb < budget,
+                "test process RSS {rss_mb:.1} MB exceeds budget {budget:.0} MB"
+            );
+        }
+    }
+
+    #[test]
+    fn render_performance_budget() {
+        let mut renderer = Renderer::new();
+        let ui = golden_ui(ViewMode::Grid);
+        let thumbs = HashMap::new();
+        let scene = golden_scene(&thumbs);
+        let _ = renderer.render_scaled(960, 540, 1.0, &ui, &scene);
+        let started = std::time::Instant::now();
+        let frames = 8usize;
+        for _ in 0..frames {
+            let _ = renderer.render_scaled(960, 540, 1.0, &ui, &scene).unwrap();
+        }
+        let average_ms = started.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+        let budget = if cfg!(debug_assertions) { 500.0 } else { 80.0 };
+        assert!(
+            average_ms < budget,
+            "average {average_ms:.1} ms/frame exceeds budget {budget:.0} ms"
+        );
     }
 }

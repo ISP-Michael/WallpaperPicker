@@ -37,7 +37,9 @@ pub fn is_wallpaper(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
         return false;
     };
-    EXTENSIONS.iter().any(|candidate| ext.eq_ignore_ascii_case(candidate))
+    EXTENSIONS
+        .iter()
+        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
 }
 
 fn fnv1a64(seed: u64, bytes: &[u8]) -> u64 {
@@ -186,7 +188,9 @@ fn decode_image(path: &Path) -> Result<DynamicImage, String> {
     limits.max_image_height = Some(MAX_DIM);
     limits.max_alloc = Some(MAX_ALLOC);
     reader.limits(limits);
-    let reader = reader.with_guessed_format().map_err(|err| err.to_string())?;
+    let reader = reader
+        .with_guessed_format()
+        .map_err(|err| err.to_string())?;
     let mut decoder = reader.into_decoder().map_err(|err| err.to_string())?;
     let (width, height) = decoder.dimensions();
     if width == 0 || height == 0 {
@@ -215,7 +219,8 @@ fn flatten_in_place(image: &mut RgbaImage, background: [u8; 3]) {
             let inverse = 255 - alpha;
             for channel in 0..3 {
                 let src = u32::from(pixel[channel]);
-                pixel[channel] = ((src * alpha + u32::from(background[channel]) * inverse + 127) / 255) as u8;
+                pixel[channel] =
+                    ((src * alpha + u32::from(background[channel]) * inverse + 127) / 255) as u8;
             }
         }
         pixel[3] = 255;
@@ -229,26 +234,27 @@ fn cover_resize(image: &RgbaImage, target_w: u32, target_h: u32) -> RgbaImage {
     if width == 0 || height == 0 || target_w == 0 || target_h == 0 {
         return RgbaImage::new(1, 1);
     }
-    let (crop_w, crop_h) = if u64::from(width) * u64::from(target_h)
-        >= u64::from(height) * u64::from(target_w)
-    {
-        let cw = (u64::from(height) * u64::from(target_w) / u64::from(target_h)).max(1);
-        (cw.min(u64::from(width)) as u32, height)
-    } else {
-        let ch = (u64::from(width) * u64::from(target_h) / u64::from(target_w)).max(1);
-        (width, ch.min(u64::from(height)) as u32)
-    };
+    let (crop_w, crop_h) =
+        if u64::from(width) * u64::from(target_h) >= u64::from(height) * u64::from(target_w) {
+            let cw = (u64::from(height) * u64::from(target_w) / u64::from(target_h)).max(1);
+            (cw.min(u64::from(width)) as u32, height)
+        } else {
+            let ch = (u64::from(width) * u64::from(target_h) / u64::from(target_w)).max(1);
+            (width, ch.min(u64::from(height)) as u32)
+        };
     let offset_x = (width - crop_w) / 2;
     let offset_y = (height - crop_h) / 2;
     let mut out = RgbaImage::new(target_w, target_h);
     for ty in 0..target_h {
         let sy0 = offset_y + ((u64::from(ty) * u64::from(crop_h)) / u64::from(target_h)) as u32;
-        let sy1 = (offset_y + ((u64::from(ty + 1) * u64::from(crop_h)) / u64::from(target_h)) as u32)
+        let sy1 = (offset_y
+            + ((u64::from(ty + 1) * u64::from(crop_h)) / u64::from(target_h)) as u32)
             .max(sy0 + 1)
             .min(offset_y + crop_h);
         for tx in 0..target_w {
             let sx0 = offset_x + ((u64::from(tx) * u64::from(crop_w)) / u64::from(target_w)) as u32;
-            let sx1 = (offset_x + ((u64::from(tx + 1) * u64::from(crop_w)) / u64::from(target_w)) as u32)
+            let sx1 = (offset_x
+                + ((u64::from(tx + 1) * u64::from(crop_w)) / u64::from(target_w)) as u32)
                 .max(sx0 + 1)
                 .min(offset_x + crop_w);
             let mut sums = [0u64; 4];
@@ -263,18 +269,17 @@ fn cover_resize(image: &RgbaImage, target_w: u32, target_h: u32) -> RgbaImage {
                     count += 1;
                 }
             }
-            if count > 0 {
-                out.put_pixel(
-                    tx,
-                    ty,
-                    image::Rgba([
-                        (sums[0] / count) as u8,
-                        (sums[1] / count) as u8,
-                        (sums[2] / count) as u8,
-                        (sums[3] / count) as u8,
-                    ]),
-                );
-            }
+            let count = count.max(1);
+            out.put_pixel(
+                tx,
+                ty,
+                image::Rgba([
+                    (sums[0] / count) as u8,
+                    (sums[1] / count) as u8,
+                    (sums[2] / count) as u8,
+                    (sums[3] / count) as u8,
+                ]),
+            );
         }
     }
     out
@@ -285,26 +290,27 @@ fn cover_resize_rgb(image: &image::RgbImage, target_w: u32, target_h: u32) -> Rg
     if width == 0 || height == 0 || target_w == 0 || target_h == 0 {
         return RgbaImage::new(1, 1);
     }
-    let (crop_w, crop_h) = if u64::from(width) * u64::from(target_h)
-        >= u64::from(height) * u64::from(target_w)
-    {
-        let cw = (u64::from(height) * u64::from(target_w) / u64::from(target_h)).max(1);
-        (cw.min(u64::from(width)) as u32, height)
-    } else {
-        let ch = (u64::from(width) * u64::from(target_h) / u64::from(target_w)).max(1);
-        (width, ch.min(u64::from(height)) as u32)
-    };
+    let (crop_w, crop_h) =
+        if u64::from(width) * u64::from(target_h) >= u64::from(height) * u64::from(target_w) {
+            let cw = (u64::from(height) * u64::from(target_w) / u64::from(target_h)).max(1);
+            (cw.min(u64::from(width)) as u32, height)
+        } else {
+            let ch = (u64::from(width) * u64::from(target_h) / u64::from(target_w)).max(1);
+            (width, ch.min(u64::from(height)) as u32)
+        };
     let offset_x = (width - crop_w) / 2;
     let offset_y = (height - crop_h) / 2;
     let mut out = RgbaImage::new(target_w, target_h);
     for ty in 0..target_h {
         let sy0 = offset_y + ((u64::from(ty) * u64::from(crop_h)) / u64::from(target_h)) as u32;
-        let sy1 = (offset_y + ((u64::from(ty + 1) * u64::from(crop_h)) / u64::from(target_h)) as u32)
+        let sy1 = (offset_y
+            + ((u64::from(ty + 1) * u64::from(crop_h)) / u64::from(target_h)) as u32)
             .max(sy0 + 1)
             .min(offset_y + crop_h);
         for tx in 0..target_w {
             let sx0 = offset_x + ((u64::from(tx) * u64::from(crop_w)) / u64::from(target_w)) as u32;
-            let sx1 = (offset_x + ((u64::from(tx + 1) * u64::from(crop_w)) / u64::from(target_w)) as u32)
+            let sx1 = (offset_x
+                + ((u64::from(tx + 1) * u64::from(crop_w)) / u64::from(target_w)) as u32)
                 .max(sx0 + 1)
                 .min(offset_x + crop_w);
             let mut sums = [0u64; 3];
@@ -318,18 +324,17 @@ fn cover_resize_rgb(image: &image::RgbImage, target_w: u32, target_h: u32) -> Rg
                     count += 1;
                 }
             }
-            if count > 0 {
-                out.put_pixel(
-                    tx,
-                    ty,
-                    image::Rgba([
-                        (sums[0] / count) as u8,
-                        (sums[1] / count) as u8,
-                        (sums[2] / count) as u8,
-                        255,
-                    ]),
-                );
-            }
+            let count = count.max(1);
+            out.put_pixel(
+                tx,
+                ty,
+                image::Rgba([
+                    (sums[0] / count) as u8,
+                    (sums[1] / count) as u8,
+                    (sums[2] / count) as u8,
+                    255,
+                ]),
+            );
         }
     }
     out
@@ -401,7 +406,9 @@ pub fn load_thumb(item: &Item) -> Result<(Pixmap, usize), String> {
         Err(_) => {
             let _ = std::fs::remove_file(&item.thumb);
             ensure_thumb(item)?;
-            image::open(&item.thumb).map_err(|err| err.to_string())?.to_rgba8()
+            image::open(&item.thumb)
+                .map_err(|err| err.to_string())?
+                .to_rgba8()
         }
     };
     let category = match cached_category(item) {
@@ -440,7 +447,11 @@ pub fn classify_rgba(image: &RgbaImage) -> usize {
     let mut histogram = [0.0f64; BINS];
     let mut chromatic = 0.0f64;
     let mut total = 0.0f64;
-    let step: u32 = if u64::from(width) * u64::from(height) > 24_000 { 2 } else { 1 };
+    let step: u32 = if u64::from(width) * u64::from(height) > 24_000 {
+        2
+    } else {
+        1
+    };
     let mut y = 0;
     while y < height {
         let mut x = 0;
@@ -497,7 +508,11 @@ fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
         ((r - g) / delta + 4.0) / 6.0
     };
 
-    let saturation = if max <= f32::EPSILON { 0.0 } else { delta / max };
+    let saturation = if max <= f32::EPSILON {
+        0.0
+    } else {
+        delta / max
+    };
     (hue, saturation, max)
 }
 
@@ -525,7 +540,11 @@ mod tests {
                 img.put_pixel(x, y, image::Rgba([240, 20, 20, 255]));
             }
         }
-        assert_eq!(classify_rgba(&img), 6, "small red accent must not beat blue area");
+        assert_eq!(
+            classify_rgba(&img),
+            6,
+            "small red accent must not beat blue area"
+        );
     }
 
     #[test]

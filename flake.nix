@@ -11,7 +11,7 @@
 
       wallpaper-picker = pkgs.rustPlatform.buildRustPackage {
         pname = "wallpaper-picker";
-        version = "0.1.0";
+        version = "1.0.0";
 
         src = lib.fileset.toSource {
           root = ./rs;
@@ -19,6 +19,7 @@
             ./rs/Cargo.toml
             ./rs/Cargo.lock
             ./rs/src
+            ./rs/tests
           ];
         };
 

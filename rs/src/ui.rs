@@ -1,6 +1,6 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use crate::theme::{Theme, CATEGORIES};
+use crate::theme::{CATEGORIES, Theme};
 use crate::wallpapers::{self, Item, ScanOutcome};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -94,7 +94,11 @@ impl CarouselLayout {
     }
 
     pub fn card_rect_at(&self, delta: i32, x: f32) -> Rect {
-        let width = if delta == 0 { self.current_w } else { self.slice_w };
+        let width = if delta == 0 {
+            self.current_w
+        } else {
+            self.slice_w
+        };
         Rect {
             x,
             y: self.y,
@@ -270,6 +274,9 @@ pub struct UiState {
     pub message: Option<String>,
     pub scroll_row: usize,
     pub hover: Hover,
+    pub hover_t: f32,
+    pub select_t: f32,
+    pub show_help: bool,
     pub theme_busy: bool,
     pub loading: bool,
     pub selection: Option<(usize, usize)>,
@@ -296,6 +303,9 @@ impl UiState {
             message: None,
             scroll_row: 0,
             hover: Hover::None,
+            hover_t: 1.0,
+            select_t: 1.0,
+            show_help: false,
             theme_busy: false,
             loading: false,
             selection: None,
@@ -315,6 +325,9 @@ impl UiState {
         self.focus = Focus::List;
         self.message = None;
         self.hover = Hover::None;
+        self.hover_t = 1.0;
+        self.select_t = 1.0;
+        self.show_help = false;
         self.remembered = None;
         self.scroll_row = 0;
     }
@@ -514,10 +527,8 @@ impl UiState {
                     index = last_row * cols + col.min(last_col);
                 }
             }
-        } else if dy < 0 {
-            if index >= cols {
-                index -= cols;
-            }
+        } else if dy < 0 && index >= cols {
+            index -= cols;
         }
         self.selected = index.min(len - 1);
         self.remember_selection();
@@ -551,10 +562,9 @@ impl UiState {
 
     pub fn scroll_grid(&mut self, direction: i32, grid: &GridLayout, count: usize) {
         let cols = grid.cols.max(1);
-        let total_rows = (count + cols - 1) / cols;
+        let total_rows = count.div_ceil(cols);
         let max_top = total_rows.saturating_sub(grid.rows_visible);
-        self.scroll_row = (self.scroll_row as i32 + direction)
-            .clamp(0, max_top as i32) as usize;
+        self.scroll_row = (self.scroll_row as i32 + direction).clamp(0, max_top as i32) as usize;
         if count == 0 {
             return;
         }
@@ -583,22 +593,15 @@ impl UiState {
         if len == 0 {
             return Vec::new();
         }
-
-        let mut out = Vec::new();
-        for index in 0..len {
-            let mut delta = index as i32 - self.selected as i32;
-            if len > 1 {
-                let half = len as f32 / 2.0;
-                if delta as f32 > half {
-                    delta -= len as i32;
-                }
-                if (delta as f32) < -half {
-                    delta += len as i32;
-                }
-            }
-            if delta.abs() <= 4 {
-                out.push((index, delta));
-            }
+        let half = (len / 2) as i32;
+        let min_delta = if len % 2 == 0 { -(half - 1) } else { -half };
+        let max_delta = half;
+        let low = min_delta.max(-4);
+        let high = max_delta.min(4);
+        let mut out = Vec::with_capacity((high - low + 1) as usize);
+        for delta in low..=high {
+            let index = (self.selected as i32 + delta).rem_euclid(len as i32) as usize;
+            out.push((index, delta));
         }
         out.sort_by_key(|(_, delta)| delta.abs());
         out
@@ -757,7 +760,7 @@ impl UiState {
             skew: 30.0,
         };
 
-        let grid_w = (width - 120.0).max(100.0).min(1500.0);
+        let grid_w = (width - 120.0).clamp(100.0, 1500.0);
         let cols = 5usize;
         let cell_w = ((grid_w - 48.0) / cols as f32).floor().max(1.0);
         let content_w = (cols as f32 * cell_w - 12.0).max(1.0);
@@ -802,7 +805,7 @@ impl UiState {
 
     pub fn hit_with<F>(&self, frame: &Frame, x: f32, y: f32, card_x: F) -> Hover
     where
-        F: Fn(&Path, i32) -> f32,
+        F: Fn(u64, i32) -> f32,
     {
         if !self.query.is_empty() && search_clear_rect(frame).contains(x, y) {
             return Hover::SearchClear;
@@ -818,7 +821,7 @@ impl UiState {
                         continue;
                     };
                     let item = &self.all[item_index];
-                    let cx = card_x(&item.path, delta);
+                    let cx = card_x(item.cache_key, delta);
                     if frame.carousel.contains_at(delta, cx, x, y) {
                         return Hover::Card(index);
                     }
@@ -827,7 +830,8 @@ impl UiState {
             ViewMode::Grid => {
                 if frame.grid.rect.contains(x, y) && frame.grid.cell_w > 0.0 {
                     let local_x = x - frame.grid.rect.x;
-                    let local_y = y - frame.grid.rect.y + frame.grid.scroll_row as f32 * frame.grid.cell_h;
+                    let local_y =
+                        y - frame.grid.rect.y + frame.grid.scroll_row as f32 * frame.grid.cell_h;
                     if local_x >= 0.0 && local_y >= 0.0 {
                         let col = (local_x / frame.grid.cell_w).floor() as usize;
                         let row = (local_y / frame.grid.cell_h).floor() as usize;
@@ -855,7 +859,7 @@ impl UiState {
 
     #[allow(dead_code)]
     pub fn hit(&self, frame: &Frame, x: f32, y: f32) -> Hover {
-        self.hit_with(frame, x, y, |_path, delta| frame.carousel.card_x(delta))
+        self.hit_with(frame, x, y, |_id, delta| frame.carousel.card_x(delta))
     }
 }
 
@@ -1008,7 +1012,7 @@ mod tests {
 
     #[test]
     fn carousel_visible_no_duplicates() {
-        for n in [0usize, 1, 2, 3, 5, 18] {
+        for n in [0usize, 1, 2, 3, 5, 8, 9, 18] {
             let ui = ui_with(n);
             let vis = ui.visible_carousel();
             let mut indices: Vec<usize> = vis.iter().map(|(i, _)| *i).collect();

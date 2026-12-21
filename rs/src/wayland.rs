@@ -1,8 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
@@ -57,9 +57,11 @@ pub struct Daemon {
     layer: Option<LayerSurface>,
     qh: QueueHandle<Self>,
     tx: calloop::channel::Sender<Msg>,
+    loop_handle: calloop::LoopHandle<'static, Daemon>,
 
     width: u32,
     height: u32,
+    scale: i32,
     fallback: (u32, u32),
     visible: bool,
     configured: bool,
@@ -80,10 +82,11 @@ pub struct Daemon {
     background_fade: Option<(Instant, Arc<Pixmap>)>,
     bg_job: Option<BackgroundJob>,
     bg_gen: u64,
-    card_anim: HashMap<PathBuf, CardAnimation>,
+    card_anim: HashMap<u64, CardAnimation>,
     frame_pending: bool,
     needs_redraw: bool,
     instant: bool,
+    frame_buf: Option<Pixmap>,
     trace: bool,
     palette: PaletteSnapshot,
     theme_job: Option<String>,
@@ -92,7 +95,8 @@ pub struct Daemon {
     thumbs_job: Option<u64>,
     full_gen: u64,
     full_job: Option<(u64, PathBuf, u32, u32)>,
-    full_failed: HashSet<PathBuf>,
+    full_failed: HashMap<PathBuf, u64>,
+    thumb_failed: HashMap<PathBuf, u64>,
     watcher_stop: Arc<AtomicBool>,
     shift: bool,
     ctrl: bool,
@@ -102,6 +106,15 @@ pub struct Daemon {
     last_pointer: Option<(f32, f32)>,
     pressed: Option<(f32, f32)>,
     quit: bool,
+    search_gen: u64,
+    search_keep: Option<PathBuf>,
+    search_drag: Option<usize>,
+    toast_gen: u64,
+    hover_anim: Option<Instant>,
+    select_anim: Option<Instant>,
+    last_hover: Hover,
+    last_selected: usize,
+    last_filter: usize,
 }
 
 struct BackgroundLayer {
@@ -135,8 +148,7 @@ impl CardAnimation {
     }
 
     fn running(&self, now: Instant) -> bool {
-        now.duration_since(self.start).as_secs_f32() < 0.110
-            && (self.from - self.to).abs() > 0.1
+        now.duration_since(self.start).as_secs_f32() < 0.110 && (self.from - self.to).abs() > 0.1
     }
 }
 
@@ -193,12 +205,14 @@ impl Daemon {
         globals: &GlobalList,
         qh: &QueueHandle<Self>,
         tx: calloop::channel::Sender<Msg>,
+        loop_handle: calloop::LoopHandle<'static, Daemon>,
     ) -> Result<Self, String> {
         let compositor = CompositorState::bind(globals, qh)
             .map_err(|err| format!("wl_compositor is not available: {err}"))?;
         let layer_shell = LayerShell::bind(globals, qh)
             .map_err(|err| format!("wlr_layer_shell is not available: {err}"))?;
-        let shm = Shm::bind(globals, qh).map_err(|err| format!("wl_shm is not available: {err}"))?;
+        let shm =
+            Shm::bind(globals, qh).map_err(|err| format!("wl_shm is not available: {err}"))?;
         let formats = shm.formats();
         let shm_format = if formats.contains(&wl_shm::Format::Abgr8888) {
             wl_shm::Format::Abgr8888
@@ -223,8 +237,10 @@ impl Daemon {
             layer: None,
             qh: qh.clone(),
             tx,
+            loop_handle,
             width: 0,
             height: 0,
+            scale: 1,
             fallback: (1920, 1080),
             visible: false,
             configured: false,
@@ -247,6 +263,7 @@ impl Daemon {
             frame_pending: false,
             needs_redraw: false,
             instant: false,
+            frame_buf: None,
             trace: std::env::var_os("WP_TRACE").is_some(),
             palette,
             theme_job: None,
@@ -255,7 +272,8 @@ impl Daemon {
             thumbs_job: None,
             full_gen: 0,
             full_job: None,
-            full_failed: HashSet::new(),
+            full_failed: HashMap::new(),
+            thumb_failed: HashMap::new(),
             watcher_stop: Arc::new(AtomicBool::new(false)),
             shift: false,
             ctrl: false,
@@ -265,6 +283,15 @@ impl Daemon {
             last_pointer: None,
             pressed: None,
             quit: false,
+            search_gen: 0,
+            search_keep: None,
+            search_drag: None,
+            toast_gen: 0,
+            hover_anim: None,
+            select_anim: None,
+            last_hover: Hover::None,
+            last_selected: 0,
+            last_filter: 0,
         };
         daemon.reload_library(true);
         daemon.start_watcher();
@@ -280,8 +307,7 @@ impl Daemon {
         let _ = std::thread::Builder::new()
             .name("file-watcher".into())
             .spawn(move || {
-                let files_stamp =
-                    || file_stamp(&settings) ^ file_stamp(&palette).rotate_left(17);
+                let files_stamp = || file_stamp(&settings) ^ file_stamp(&palette).rotate_left(17);
                 let mut last_files = files_stamp();
                 let mut last_dir = file_stamp(&dir);
                 let mut pending_dir: Option<Instant> = None;
@@ -325,9 +351,10 @@ impl Daemon {
             + usize::from(self.bg_job.is_some())
             + usize::from(self.full_job.is_some());
         format!(
-            "size={}x{} visible={} view={} items={} filtered={} selected={} current={} theme={} busy={} loading={} jobs={} images={} font_ok={} format={:?} cursor={} palette_degraded={} palette_errors={} scan_error={}",
+            "size={}x{} scale={} visible={} view={} items={} filtered={} selected={} current={} theme={} busy={} loading={} jobs={} images={} font_ok={} text_cache={} thumb_errors={} decode_failed={} format={:?} cursor={} palette_degraded={} palette_errors={} scan_error={}",
             self.width,
             self.height,
+            self.scale,
             self.visible,
             match self.ui.view {
                 ViewMode::Carousel => "carousel",
@@ -347,6 +374,9 @@ impl Daemon {
             jobs,
             self.images.len(),
             self.renderer.text.font_ok(),
+            self.renderer.text.cache_len(),
+            self.thumb_failed.len(),
+            self.full_failed.len(),
             self.shm_format,
             self.cursor_shape.is_some(),
             self.palette.degraded,
@@ -368,7 +398,9 @@ impl Daemon {
         self.thumb_keys
             .retain(|path, key| wanted.get(path) == Some(key));
         self.images.retain(|path, _| wanted.contains_key(path));
-        self.full_failed.retain(|path| wanted.contains_key(path));
+        self.full_failed.retain(|path, _| wanted.contains_key(path));
+        self.thumb_failed
+            .retain(|path, _| wanted.contains_key(path));
         self.full_job = None;
         self.full_gen += 1;
     }
@@ -390,9 +422,7 @@ impl Daemon {
     }
 
     fn after_filter_change(&mut self) {
-        let frame = self
-            .ui
-            .frame(self.width.max(1), self.height.max(1));
+        let frame = self.ui.frame(self.width.max(1), self.height.max(1));
         if self.ui.view == ViewMode::Grid {
             self.ui.ensure_grid_visible(&frame.grid);
         }
@@ -411,7 +441,10 @@ impl Daemon {
             .all
             .iter()
             .filter(|item| {
-                self.thumbs.get(&item.path).is_none()
+                if self.thumb_failed.get(&item.path) == Some(&item.cache_key) {
+                    return false;
+                }
+                !self.thumbs.contains_key(&item.path)
                     || self.thumb_keys.get(&item.path) != Some(&item.cache_key)
             })
             .cloned()
@@ -428,15 +461,18 @@ impl Daemon {
             .spawn(move || {
                 let mut entries = Vec::with_capacity(pending.len());
                 for item in pending {
-                    let result = wallpapers::ensure_thumb(&item)
-                        .and_then(|_| wallpapers::load_thumb(&item));
+                    let result =
+                        wallpapers::ensure_thumb(&item).and_then(|_| wallpapers::load_thumb(&item));
                     entries.push(ThumbEntry {
                         path: item.path.clone(),
                         key: item.cache_key,
                         result,
                     });
                 }
-                let _ = tx.send(Msg::Thumbs { generation, entries });
+                let _ = tx.send(Msg::Thumbs {
+                    generation,
+                    entries,
+                });
             });
         if spawned.is_err() {
             self.thumbs_job = None;
@@ -461,8 +497,18 @@ impl Daemon {
     fn teardown_window(&mut self) {
         self.visible = false;
         self.configured = false;
+        self.frame_buf = None;
+        self.search_drag = None;
         self.frame_pending = false;
-        self.needs_redraw = false;
+        self.needs_redraw = true;
+        self.search_gen += 1;
+        self.search_keep = None;
+        self.search_drag = None;
+        self.hover_anim = None;
+        self.select_anim = None;
+        self.last_hover = Hover::None;
+        self.ui.hover_t = 1.0;
+        self.ui.select_t = 1.0;
         self.card_anim.clear();
         self.background_fade = None;
         self.background = None;
@@ -496,7 +542,10 @@ impl Daemon {
 
     pub fn handle_msg(&mut self, msg: Msg) {
         match msg {
-            Msg::Thumbs { generation, entries } => {
+            Msg::Thumbs {
+                generation,
+                entries,
+            } => {
                 if generation != self.thumbs_gen {
                     return;
                 }
@@ -504,11 +553,10 @@ impl Daemon {
                 for entry in entries {
                     match entry.result {
                         Ok((pixmap, category)) => {
-                            if let Some(item) = self
-                                .ui
-                                .all
-                                .iter_mut()
-                                .find(|item| item.path == entry.path && item.cache_key == entry.key)
+                            if let Some(item) =
+                                self.ui.all.iter_mut().find(|item| {
+                                    item.path == entry.path && item.cache_key == entry.key
+                                })
                             {
                                 item.category = category;
                                 item.classified = true;
@@ -518,6 +566,8 @@ impl Daemon {
                         }
                         Err(err) => {
                             eprintln!("wallpaper-picker: thumb {}: {err}", entry.path.display());
+                            config::log_warn(&format!("thumb {}: {err}", entry.path.display()));
+                            self.thumb_failed.insert(entry.path, entry.key);
                         }
                     }
                 }
@@ -549,13 +599,13 @@ impl Daemon {
                     self.schedule_redraw();
                     return;
                 }
-                if self.width != width || self.height != height {
+                if self.physical_size() != (width, height) {
                     self.schedule_redraw();
                     return;
                 }
                 match result {
                     Ok(pixmap) => {
-                        if self.width != width || self.height != height {
+                        if self.physical_size() != (width, height) {
                             return;
                         }
                         self.images.insert(path.clone(), Arc::new(pixmap));
@@ -570,8 +620,16 @@ impl Daemon {
                     }
                     Err(err) => {
                         eprintln!("wallpaper-picker: full {}: {err}", path.display());
-                        self.full_failed.insert(path);
-                        self.schedule_redraw();
+                        config::log_warn(&format!("full {}: {err}", path.display()));
+                        let key = self
+                            .ui
+                            .all
+                            .iter()
+                            .find(|item| item.path == path)
+                            .map(|item| item.cache_key)
+                            .unwrap_or(0);
+                        self.full_failed.insert(path, key);
+                        self.show_message(format!("Could not decode preview: {err}"));
                     }
                 }
             }
@@ -594,7 +652,7 @@ impl Daemon {
                 if self.ui.selected_path().as_deref() != Some(path.as_path()) {
                     return;
                 }
-                if self.width != width || self.height != height {
+                if self.physical_size() != (width, height) {
                     return;
                 }
                 let Some(pixmap) = result else {
@@ -626,7 +684,7 @@ impl Daemon {
                         snapshot.mode = Mode::parse(&target).unwrap_or(snapshot.mode);
                     }
                     Err(err) => {
-                        self.ui.message = Some(format!("Could not switch theme: {err}"));
+                        self.show_message(format!("Could not switch theme: {err}"));
                     }
                 }
                 self.palette = snapshot;
@@ -655,7 +713,7 @@ impl Daemon {
                         self.close();
                     }
                     Err(err) => {
-                        self.ui.message = Some(format!("Could not apply wallpaper: {err}"));
+                        self.show_message(format!("Could not apply wallpaper: {err}"));
                         if let Some(reply) = reply {
                             let _ = reply.send(format!("error: {err}"));
                         }
@@ -736,6 +794,7 @@ impl Daemon {
                 self.renderer.clear_cache();
                 self.images.clear();
                 self.full_failed.clear();
+                self.thumb_failed.clear();
                 unsafe {
                     libc::malloc_trim(0);
                 }
@@ -759,6 +818,10 @@ impl Daemon {
         } else {
             self.open();
         }
+    }
+
+    fn physical_size(&self) -> (u32, u32) {
+        crate::render::physical_size(self.width.max(1), self.height.max(1), self.scale as f32)
     }
 
     fn remember_output(&mut self, output: &wl_output::WlOutput) {
@@ -788,6 +851,7 @@ impl Daemon {
         layer.set_exclusive_zone(-1);
         layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
         layer.set_size(0, 0);
+        layer.wl_surface().set_buffer_scale(self.scale);
         layer.commit();
         self.layer = Some(layer);
         self.configured = false;
@@ -800,22 +864,40 @@ impl Daemon {
 
         self.ensure_layer();
         if self.pool.is_none() {
-            self.pool = SlotPool::new(1920 * 1080 * 4, &self.shm).ok();
+            let (pw, ph) = crate::render::physical_size(
+                self.fallback.0.max(1),
+                self.fallback.1.max(1),
+                self.scale as f32,
+            );
+            let capacity = (pw as usize)
+                .saturating_mul(ph as usize)
+                .saturating_mul(4)
+                .min(8192 * 8192 * 4);
+            self.pool = SlotPool::new(capacity, &self.shm).ok();
         }
         self.ui.clear_for_open();
         self.reload_library(true);
+        self.last_selected = self.ui.selected;
+        self.last_filter = self.ui.color_filter;
         self.visible = true;
         self.configured = false;
         self.wheel_accum = 0.0;
         self.last_wheel = Instant::now();
         self.frame_pending = false;
-        self.needs_redraw = false;
+        self.needs_redraw = true;
+        self.search_gen += 1;
+        self.search_keep = None;
+        self.search_drag = None;
+        self.hover_anim = None;
+        self.select_anim = None;
+        self.last_hover = Hover::None;
+        self.ui.hover_t = 1.0;
+        self.ui.select_t = 1.0;
         self.card_anim.clear();
         self.background_fade = None;
         self.background = None;
         self.bg_job = None;
         self.bg_gen += 1;
-        self.full_failed.clear();
         self.pressed = None;
         self.last_pointer = None;
         self.shift = false;
@@ -847,8 +929,7 @@ impl Daemon {
             if let Some(reply) = reply {
                 let _ = reply.send(format!("error: {err}"));
             } else {
-                this.ui.message = Some(format!("Could not apply wallpaper: {err}"));
-                this.schedule_redraw();
+                this.show_message(format!("Could not apply wallpaper: {err}"));
             }
         };
         let validated = match config::validate_wallpaper_path(&path) {
@@ -918,7 +999,7 @@ impl Daemon {
             self.theme_job = None;
             self.ui.theme_busy = false;
             self.ui.theme = self.palette.active();
-            self.ui.message = Some("Could not start theme switch".to_string());
+            self.show_message("Could not start theme switch".to_string());
             self.schedule_redraw();
             return Err("could not start theme worker".to_string());
         }
@@ -957,6 +1038,8 @@ impl Daemon {
     }
 
     fn reload_items(&mut self) {
+        self.full_failed.clear();
+        self.thumb_failed.clear();
         let snapshot = PaletteSnapshot::load();
         self.palette = snapshot;
         let theme = self.palette.active();
@@ -993,11 +1076,9 @@ impl Daemon {
         let Some(path) = self.ui.selected_path() else {
             return;
         };
+        let (width, height) = self.physical_size();
         if let Some(background) = &self.background {
-            if background.path == path
-                && background.width == self.width
-                && background.height == self.height
-            {
+            if background.path == path && background.width == width && background.height == height {
                 return;
             }
         }
@@ -1005,12 +1086,12 @@ impl Daemon {
             return;
         };
         if let Some(pixmap) =
-            Renderer::build_background(Some(&thumb), self.width, self.height, &self.ui.theme)
+            Renderer::build_background(Some(&thumb), width, height, &self.ui.theme)
         {
             self.background = Some(BackgroundLayer {
                 path,
-                width: self.width,
-                height: self.height,
+                width,
+                height,
                 hires: false,
                 pixmap: Arc::new(pixmap),
             });
@@ -1037,8 +1118,7 @@ impl Daemon {
         let Some(path) = self.ui.selected_path() else {
             return;
         };
-        let width = self.width;
-        let height = self.height;
+        let (width, height) = self.physical_size();
         let Some((source, hires)) = self.background_source(&path) else {
             return;
         };
@@ -1052,10 +1132,7 @@ impl Daemon {
             }
         }
         if let Some(job) = &self.bg_job {
-            if job.path == path
-                && job.width == width
-                && job.height == height
-                && job.hires == hires
+            if job.path == path && job.width == width && job.height == height && job.hires == hires
             {
                 return;
             }
@@ -1096,8 +1173,7 @@ impl Daemon {
         let Some(path) = self.ui.selected_path() else {
             return;
         };
-        let width = self.width;
-        let height = self.height;
+        let (width, height) = self.physical_size();
         let desired_hires = self.images.contains_key(&path);
         if let Some(background) = &self.background {
             if background.path == path
@@ -1127,9 +1203,18 @@ impl Daemon {
         let Some(path) = self.ui.selected_path() else {
             return;
         };
-        let width = self.width;
-        let height = self.height;
-        if self.images.contains_key(&path) || self.full_failed.contains(&path) {
+        let (width, height) = self.physical_size();
+        let item_key = self
+            .ui
+            .all
+            .iter()
+            .find(|item| item.path == path)
+            .map(|item| item.cache_key)
+            .unwrap_or(0);
+        if self.images.contains_key(&path) {
+            return;
+        }
+        if self.full_failed.get(&path) == Some(&item_key) {
             return;
         }
         if self.full_job.is_some() {
@@ -1154,7 +1239,7 @@ impl Daemon {
             });
         if spawned.is_err() {
             self.full_job = None;
-            self.full_failed.insert(path);
+            self.full_failed.insert(path, item_key);
         }
     }
 
@@ -1165,6 +1250,32 @@ impl Daemon {
         let draw_started = Instant::now();
         self.ui.theme_busy = self.theme_job.is_some() || self.apply_job.is_some();
         self.ui.loading = self.thumbs_job.is_some();
+        let now = Instant::now();
+        if self.ui.hover != self.last_hover {
+            self.last_hover = self.ui.hover;
+            self.hover_anim = Some(now);
+        }
+        let hover_t = self
+            .hover_anim
+            .map(|start| (now.duration_since(start).as_secs_f32() / 0.12).clamp(0.0, 1.0))
+            .unwrap_or(1.0);
+        if hover_t >= 1.0 {
+            self.hover_anim = None;
+        }
+        self.ui.hover_t = hover_t;
+        if self.ui.selected != self.last_selected || self.ui.color_filter != self.last_filter {
+            self.last_selected = self.ui.selected;
+            self.last_filter = self.ui.color_filter;
+            self.select_anim = Some(now);
+        }
+        let select_t = self
+            .select_anim
+            .map(|start| (now.duration_since(start).as_secs_f32() / 0.18).clamp(0.0, 1.0))
+            .unwrap_or(1.0);
+        if select_t >= 1.0 {
+            self.select_anim = None;
+        }
+        self.ui.select_t = select_t;
         let was_animating = self.animating() || self.background_fade.is_some();
         self.ensure_background();
         self.request_full_image();
@@ -1176,6 +1287,7 @@ impl Daemon {
             self.renderer.prewarm_cards(
                 self.width,
                 self.height,
+                self.scale as f32,
                 &self.ui,
                 &self.thumbs,
                 current_arc.as_deref(),
@@ -1187,7 +1299,8 @@ impl Daemon {
 
         let width = self.width;
         let height = self.height;
-        let stride = (width * 4) as i32;
+        let (physical_w, physical_h) = self.physical_size();
+        let stride = (physical_w.saturating_mul(4)) as i32;
         let background = self.background.as_ref().map(|layer| layer.pixmap.as_ref());
         let fade_elapsed = self
             .background_fade
@@ -1216,11 +1329,31 @@ impl Daemon {
             background_fade: fade,
             card_x: Some(&card_x),
         };
-        let Some(pixmap) = self.renderer.render(width, height, &self.ui, &scene) else {
+        if self
+            .frame_buf
+            .as_ref()
+            .map(|pixmap| pixmap.width() != physical_w || pixmap.height() != physical_h)
+            .unwrap_or(true)
+        {
+            self.frame_buf = Pixmap::new(physical_w, physical_h);
+        }
+        let Some(frame_buf) = self.frame_buf.as_mut() else {
             self.frame_pending = false;
-            eprintln!("wallpaper-picker: render failed");
             return;
         };
+        if !self.renderer.draw_scaled(
+            frame_buf,
+            width,
+            height,
+            self.scale as f32,
+            &self.ui,
+            &scene,
+        ) {
+            self.frame_pending = false;
+            eprintln!("wallpaper-picker: render failed");
+            config::log_error("render failed");
+            return;
+        }
 
         if fade_elapsed >= Duration::from_millis(200) {
             self.background_fade = None;
@@ -1237,10 +1370,16 @@ impl Daemon {
                 self.frame_pending = false;
                 return;
             };
-            match pool.create_buffer(width as i32, height as i32, stride, self.shm_format) {
+            match pool.create_buffer(
+                physical_w as i32,
+                physical_h as i32,
+                stride,
+                self.shm_format,
+            ) {
                 Ok(pair) => Some(pair),
                 Err(err) => {
                     eprintln!("wallpaper-picker: could not create buffer: {err}");
+                    config::log_error(&format!("create buffer: {err}"));
                     self.frame_pending = false;
                     self.needs_redraw = true;
                     None
@@ -1250,19 +1389,15 @@ impl Daemon {
             return;
         };
         let (buffer, canvas) = buffer_pair;
+        let Some(frame_buf) = self.frame_buf.as_ref() else {
+            self.frame_pending = false;
+            return;
+        };
 
         if self.shm_format == wl_shm::Format::Abgr8888 {
-            canvas.copy_from_slice(pixmap.data());
+            canvas.copy_from_slice(frame_buf.data());
         } else {
-            for (dst, src) in canvas
-                .chunks_exact_mut(4)
-                .zip(pixmap.data().chunks_exact(4))
-            {
-                dst[0] = src[2];
-                dst[1] = src[1];
-                dst[2] = src[0];
-                dst[3] = src[3];
-            }
+            crate::render::swizzle_argb(canvas, frame_buf.data());
         }
 
         let Some(layer) = self.layer.as_ref() else {
@@ -1270,7 +1405,8 @@ impl Daemon {
             return;
         };
         let surface = layer.wl_surface();
-        surface.damage_buffer(0, 0, width as i32, height as i32);
+        surface.set_buffer_scale(self.scale);
+        surface.damage_buffer(0, 0, physical_w as i32, physical_h as i32);
         if buffer.attach_to(surface).is_err() {
             eprintln!("wallpaper-picker: could not attach buffer");
             self.frame_pending = false;
@@ -1323,13 +1459,13 @@ impl Daemon {
             let Some(&item_index) = self.ui.filtered.get(index) else {
                 continue;
             };
-            let path = self.ui.all[item_index].path.clone();
+            let id = self.ui.all[item_index].cache_key;
             let target = frame.carousel.card_x(delta);
-            visible.push(path.clone());
+            visible.push(id);
 
             if delta == 0 {
                 self.card_anim.insert(
-                    path,
+                    id,
                     CardAnimation {
                         from: target,
                         to: target,
@@ -1337,7 +1473,7 @@ impl Daemon {
                     },
                 );
             } else {
-                match self.card_anim.get_mut(&path) {
+                match self.card_anim.get_mut(&id) {
                     Some(animation) if (animation.to - target).abs() > 0.1 => {
                         let current = animation.value(now);
                         animation.from = current;
@@ -1347,7 +1483,7 @@ impl Daemon {
                     Some(_) => {}
                     None => {
                         self.card_anim.insert(
-                            path,
+                            id,
                             CardAnimation {
                                 from: target,
                                 to: target,
@@ -1359,10 +1495,10 @@ impl Daemon {
             }
         }
 
-        self.card_anim.retain(|path, _| visible.contains(path));
+        self.card_anim.retain(|id, _| visible.contains(id));
     }
 
-    fn card_positions(&self) -> HashMap<PathBuf, f32> {
+    fn card_positions(&self) -> HashMap<u64, f32> {
         let frame = self.ui.frame(self.width, self.height);
         let now = Instant::now();
 
@@ -1371,17 +1507,17 @@ impl Daemon {
             .into_iter()
             .filter_map(|(index, delta)| {
                 let item_index = *self.ui.filtered.get(index)?;
-                let path = &self.ui.all[item_index].path;
+                let id = self.ui.all[item_index].cache_key;
                 let target = frame.carousel.card_x(delta);
                 let x = if delta == 0 {
                     target
                 } else {
                     self.card_anim
-                        .get(path)
+                        .get(&id)
                         .map(|animation| animation.value(now))
                         .unwrap_or(target)
                 };
-                Some((path.clone(), x))
+                Some((id, x))
             })
             .collect()
     }
@@ -1395,6 +1531,14 @@ impl Daemon {
             .unwrap_or(false);
         fading
             || (self.visible && self.configured && self.thumbs_job.is_some())
+            || self
+                .hover_anim
+                .map(|start| now.duration_since(start).as_secs_f32() < 0.12)
+                .unwrap_or(false)
+            || self
+                .select_anim
+                .map(|start| now.duration_since(start).as_secs_f32() < 0.18)
+                .unwrap_or(false)
             || self
                 .card_anim
                 .values()
@@ -1415,9 +1559,9 @@ impl Daemon {
 
     fn hit_at(&self, frame: &Frame, x: f32, y: f32) -> Hover {
         let positions = self.card_positions();
-        self.ui.hit_with(frame, x, y, |path, delta| {
+        self.ui.hit_with(frame, x, y, |id, delta| {
             positions
-                .get(path)
+                .get(&id)
                 .copied()
                 .unwrap_or_else(|| frame.carousel.card_x(delta))
         })
@@ -1482,6 +1626,70 @@ impl Daemon {
         self.schedule_redraw();
     }
 
+    fn show_message(&mut self, message: String) {
+        self.ui.message = Some(message);
+        self.toast_gen += 1;
+        let generation = self.toast_gen;
+        let handle = self.loop_handle.clone();
+        let _ = handle.insert_source(
+            calloop::timer::Timer::from_duration(Duration::from_millis(4000)),
+            move |_, _, daemon| {
+                if daemon.toast_gen == generation {
+                    daemon.ui.message = None;
+                    daemon.schedule_redraw();
+                }
+                calloop::timer::TimeoutAction::Drop
+            },
+        );
+        self.schedule_redraw();
+    }
+
+    fn schedule_search_filter(&mut self) {
+        self.search_gen += 1;
+        let generation = self.search_gen;
+        let handle = self.loop_handle.clone();
+        let _ = handle.insert_source(
+            calloop::timer::Timer::from_duration(Duration::from_millis(100)),
+            move |_, _, daemon| {
+                if daemon.search_gen == generation {
+                    daemon.finish_search_filter();
+                }
+                calloop::timer::TimeoutAction::Drop
+            },
+        );
+    }
+
+    fn finish_search_filter(&mut self) {
+        let keep = self.search_keep.take();
+        self.ui.rebuild(keep);
+        let frame = self.ui.frame(self.width.max(1), self.height.max(1));
+        if self.ui.view == ViewMode::Grid {
+            self.ui.ensure_grid_visible(&frame.grid);
+        }
+        self.after_filter_change();
+    }
+
+    fn flush_search_filter(&mut self) {
+        if self.search_keep.is_some() {
+            self.finish_search_filter();
+        }
+    }
+
+    fn search_edit(&mut self, query: String, caret: usize) {
+        if self.search_keep.is_none() {
+            self.search_keep = self
+                .ui
+                .selected_path()
+                .or_else(|| self.ui.remembered.clone());
+        }
+        self.ui.caret = caret.min(query.chars().count());
+        self.ui.query = query;
+        self.ui.selection = None;
+        self.ui.selection_anchor = None;
+        self.schedule_search_filter();
+        self.schedule_redraw();
+    }
+
     fn search_selection(&self) -> Option<(usize, usize)> {
         let (a, b) = self.ui.selection?;
         let len = self.ui.query.chars().count();
@@ -1495,13 +1703,10 @@ impl Daemon {
     }
 
     fn search_commit(&mut self, query: String, caret: usize) {
+        self.search_gen += 1;
+        self.search_keep = None;
         self.ui.set_query_at(query, caret);
-        self.ui.selection = None;
-        self.ui.selection_anchor = None;
-        let frame = self.ui.frame(self.width.max(1), self.height.max(1));
-        if self.ui.view == ViewMode::Grid {
-            self.ui.ensure_grid_visible(&frame.grid);
-        }
+        self.after_filter_change();
         self.draw_static();
     }
 
@@ -1516,7 +1721,7 @@ impl Daemon {
         let take = inserted.len().min(available);
         chars.splice(start..end, inserted.into_iter().take(take));
         let new_query: String = chars.into_iter().collect();
-        self.search_commit(new_query, start + take);
+        self.search_edit(new_query, start + take);
     }
 
     fn search_move_caret(&mut self, caret: usize, extend: bool) {
@@ -1526,7 +1731,11 @@ impl Daemon {
         if extend {
             let anchor = self.ui.selection_anchor.unwrap_or(old);
             self.ui.selection_anchor = Some(anchor);
-            let (a, b) = if anchor <= next { (anchor, next) } else { (next, anchor) };
+            let (a, b) = if anchor <= next {
+                (anchor, next)
+            } else {
+                (next, anchor)
+            };
             self.ui.selection = if a == b { None } else { Some((a, b)) };
         } else {
             self.ui.selection = None;
@@ -1560,7 +1769,7 @@ impl Daemon {
         let mut low = 0usize;
         let mut high = len;
         while low < high {
-            let mid = (low + high + 1) / 2;
+            let mid = (low + high).div_ceil(2);
             let candidate: String = chars[..mid].iter().collect();
             if self.renderer.text.width(&candidate, size, false) <= target {
                 low = mid;
@@ -1571,8 +1780,32 @@ impl Daemon {
         low
     }
 
+    fn search_drag_update(&mut self, x: f32, anchor: usize) {
+        let frame = self.ui.frame(self.width.max(1), self.height.max(1));
+        let caret = self.search_caret_from_x(&frame, x);
+        let (start, end) = if anchor <= caret {
+            (anchor, caret)
+        } else {
+            (caret, anchor)
+        };
+        self.ui.focus = Focus::Search;
+        self.ui.caret = caret;
+        self.ui.selection_anchor = Some(anchor);
+        self.ui.selection = if start == end {
+            None
+        } else {
+            Some((start, end))
+        };
+        self.schedule_redraw();
+    }
+
     fn on_key(&mut self, event: KeyEvent, repeat: bool) {
         if !self.visible {
+            return;
+        }
+        if self.ui.show_help && event.keysym == Keysym::Escape && !repeat {
+            self.ui.show_help = false;
+            self.schedule_redraw();
             return;
         }
         if self.ui.focus == Focus::Search {
@@ -1609,6 +1842,7 @@ impl Daemon {
             if repeat {
                 return;
             }
+            self.flush_search_filter();
             if let Some(path) = self.ui.selected_path() {
                 self.start_apply(path, None);
             }
@@ -1634,13 +1868,25 @@ impl Daemon {
                 }
                 Keysym::c | Keysym::C => {
                     if let Some((start, end)) = self.search_selection() {
-                        self.ui.clipboard = self.ui.query.chars().skip(start).take(end - start).collect();
+                        self.ui.clipboard = self
+                            .ui
+                            .query
+                            .chars()
+                            .skip(start)
+                            .take(end - start)
+                            .collect();
                     }
                     return;
                 }
                 Keysym::x | Keysym::X => {
                     if let Some((start, end)) = self.search_selection() {
-                        let text: String = self.ui.query.chars().skip(start).take(end - start).collect();
+                        let text: String = self
+                            .ui
+                            .query
+                            .chars()
+                            .skip(start)
+                            .take(end - start)
+                            .collect();
                         self.ui.clipboard = text;
                         self.search_replace(start, end, "");
                     }
@@ -1758,7 +2004,12 @@ impl Daemon {
 
         if event.keysym == Keysym::Escape {
             if !repeat {
-                self.close();
+                if self.ui.show_help {
+                    self.ui.show_help = false;
+                    self.schedule_redraw();
+                } else {
+                    self.close();
+                }
             }
             return;
         }
@@ -1791,8 +2042,7 @@ impl Daemon {
         if event.keysym == Keysym::Prior || event.keysym == Keysym::Next {
             let direction = if event.keysym == Keysym::Prior { -1 } else { 1 };
             if self.ui.view == ViewMode::Grid {
-                self.ui
-                    .grid_page(direction, cols, frame.grid.rows_visible);
+                self.ui.grid_page(direction, cols, frame.grid.rows_visible);
                 self.selection_changed();
             } else if !self.ui.filtered.is_empty() {
                 let len = self.ui.filtered.len();
@@ -1847,15 +2097,19 @@ impl Daemon {
             .as_ref()
             .and_then(|text| text.chars().next())
             .map(|ch| ch.to_ascii_lowercase());
-        match event.raw_code {
-            19 => key = Some('r'),
-            34 => key = Some('g'),
-            53 => key = Some('/'),
-            35 => key = Some('h'),
-            36 => key = Some('j'),
-            37 => key = Some('k'),
-            38 => key = Some('l'),
-            _ => {}
+        if event.raw_code == 53 && self.shift {
+            key = Some('?');
+        } else {
+            match event.raw_code {
+                19 => key = Some('r'),
+                34 => key = Some('g'),
+                53 => key = Some('/'),
+                35 => key = Some('h'),
+                36 => key = Some('j'),
+                37 => key = Some('k'),
+                38 => key = Some('l'),
+                _ => {}
+            }
         }
         let Some(lower) = key else {
             return;
@@ -1883,6 +2137,13 @@ impl Daemon {
                 self.ui.toggle_view();
                 self.ui.hover = Hover::None;
                 self.after_filter_change();
+            }
+            '?' => {
+                if repeat {
+                    return;
+                }
+                self.ui.show_help = !self.ui.show_help;
+                self.schedule_redraw();
             }
             'h' => {
                 if self.ui.view == ViewMode::Carousel {
@@ -1924,6 +2185,11 @@ impl Daemon {
         if !self.visible {
             return;
         }
+        if self.ui.show_help {
+            self.ui.show_help = false;
+            self.schedule_redraw();
+            return;
+        }
         self.last_pointer = Some((x, y));
         let frame = self.ui.frame(self.width.max(1), self.height.max(1));
         let hover = self.hit_at(&frame, x, y);
@@ -1952,7 +2218,7 @@ impl Daemon {
             Hover::Theme => {
                 self.ui.focus = Focus::List;
                 if let Err(err) = self.start_theme_toggle() {
-                    self.ui.message = Some(format!("Could not switch theme: {err}"));
+                    self.show_message(format!("Could not switch theme: {err}"));
                 }
                 redraw = true;
             }
@@ -1990,8 +2256,7 @@ impl Daemon {
             }
             Hover::Retry => {
                 self.ui.focus = Focus::List;
-                let filtering =
-                    self.ui.color_filter != 0 || !self.ui.query.trim().is_empty();
+                let filtering = self.ui.color_filter != 0 || !self.ui.query.trim().is_empty();
                 if filtering {
                     self.ui.reset_filters();
                     self.after_filter_change();
@@ -2029,6 +2294,7 @@ impl Daemon {
     fn on_leave(&mut self) {
         self.pointer_serial = None;
         self.last_pointer = None;
+        self.search_drag = None;
         if self.ui.hover != Hover::None {
             self.ui.hover = Hover::None;
             self.schedule_redraw();
@@ -2123,9 +2389,39 @@ impl CompositorHandler for Daemon {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
-        _new_factor: i32,
+        surface: &wl_surface::WlSurface,
+        new_factor: i32,
     ) {
+        let current = self
+            .layer
+            .as_ref()
+            .map(|layer| layer.wl_surface() == surface)
+            .unwrap_or(false);
+        if !current {
+            return;
+        }
+        let factor = new_factor.clamp(1, 4);
+        if factor == self.scale {
+            return;
+        }
+        self.scale = factor;
+        surface.set_buffer_scale(factor);
+        self.renderer.clear_cache();
+        self.card_anim.clear();
+        self.background_fade = None;
+        self.background = None;
+        self.bg_job = None;
+        self.bg_gen += 1;
+        self.full_job = None;
+        self.full_gen += 1;
+        self.images.clear();
+        self.full_failed.clear();
+        self.thumb_failed.clear();
+        if self.visible && self.width > 0 && self.height > 0 {
+            self.prepare_initial_background();
+            self.needs_redraw = true;
+            self.schedule_redraw();
+        }
     }
 
     fn transform_changed(
@@ -2191,17 +2487,16 @@ impl OutputHandler for Daemon {
         self.remember_output(&output);
     }
 
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
-        self.remember_output(&output);
-    }
-
-    fn output_destroyed(
+    fn update_output(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: wl_output::WlOutput,
+        output: wl_output::WlOutput,
     ) {
+        self.remember_output(&output);
     }
+
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
 }
 
 impl LayerShellHandler for Daemon {
@@ -2265,7 +2560,11 @@ impl LayerShellHandler for Daemon {
                 let frame = self.ui.frame(self.width, self.height);
                 self.ui.ensure_grid_visible(&frame.grid);
             }
+            if !resized && !self.needs_redraw && !self.frame_pending && self.background.is_some() {
+                return;
+            }
             self.needs_redraw = false;
+            self.frame_pending = false;
             self.draw();
         }
     }
@@ -2449,20 +2748,38 @@ impl PointerHandler for Daemon {
                 PointerEventKind::Press { button, .. } if *button == 0x110 => {
                     self.pressed = Some((x as f32, y as f32));
                     self.last_pointer = Some((x as f32, y as f32));
-                    self.recompute_hover();
+                    let frame = self.ui.frame(self.width.max(1), self.height.max(1));
+                    if frame.bar.search.contains(x as f32, y as f32) {
+                        let caret = self.search_caret_from_x(&frame, x as f32);
+                        self.ui.focus = Focus::Search;
+                        self.ui.caret = caret;
+                        self.ui.selection_anchor = Some(caret);
+                        self.ui.selection = None;
+                        self.search_drag = Some(caret);
+                        self.ui.hover = Hover::Search;
+                        self.schedule_redraw();
+                    } else {
+                        self.recompute_hover();
+                    }
                     self.update_cursor();
                 }
                 PointerEventKind::Release { button, .. } if *button == 0x110 => {
-                    if let Some((press_x, press_y)) = self.pressed.take() {
-                        if (x as f32 - press_x).abs() <= 8.0
-                            && (y as f32 - press_y).abs() <= 8.0
-                        {
+                    if let Some(anchor) = self.search_drag.take() {
+                        self.pressed = None;
+                        self.search_drag_update(x as f32, anchor);
+                    } else if let Some((press_x, press_y)) = self.pressed.take() {
+                        if (x as f32 - press_x).abs() <= 8.0 && (y as f32 - press_y).abs() <= 8.0 {
                             self.on_click(x as f32, y as f32);
                         }
                     }
                 }
                 PointerEventKind::Motion { .. } => {
-                    self.on_motion(x as f32, y as f32);
+                    if let Some(anchor) = self.search_drag {
+                        self.last_pointer = Some((x as f32, y as f32));
+                        self.search_drag_update(x as f32, anchor);
+                    } else {
+                        self.on_motion(x as f32, y as f32);
+                    }
                     self.update_cursor();
                 }
                 PointerEventKind::Axis {

@@ -4,9 +4,9 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -131,11 +131,7 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
                 &mut len,
             )
         };
-        if rc == 0 {
-            Some(cred.uid)
-        } else {
-            None
-        }
+        if rc == 0 { Some(cred.uid) } else { None }
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -161,6 +157,7 @@ fn acquire_lock(dir: &Path) -> Result<File, String> {
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .open(&lock_path)
         .map_err(|err| format!("lock {}: {err}", lock_path.display()))?;
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -171,14 +168,19 @@ fn acquire_lock(dir: &Path) -> Result<File, String> {
 }
 
 pub fn serve(tx: calloop::channel::Sender<Msg>) -> Result<Server, String> {
-    let dir = config::runtime_dir().ok_or_else(|| "XDG_RUNTIME_DIR is not available".to_string())?;
-    let meta = std::fs::symlink_metadata(&dir).map_err(|err| format!("{}: {err}", dir.display()))?;
+    let dir =
+        config::runtime_dir().ok_or_else(|| "XDG_RUNTIME_DIR is not available".to_string())?;
+    let meta =
+        std::fs::symlink_metadata(&dir).map_err(|err| format!("{}: {err}", dir.display()))?;
     if !meta.is_dir() {
         return Err(format!("{} is not a directory", dir.display()));
     }
     let euid = unsafe { libc::geteuid() };
     if meta.uid() != euid {
-        return Err(format!("{} is not owned by the current user", dir.display()));
+        return Err(format!(
+            "{} is not owned by the current user",
+            dir.display()
+        ));
     }
     let lock = acquire_lock(&dir)?;
 
@@ -190,7 +192,8 @@ pub fn serve(tx: calloop::channel::Sender<Msg>) -> Result<Server, String> {
             return Err(format!("{} exists and is not a socket", socket.display()));
         }
     }
-    let listener = UnixListener::bind(&socket).map_err(|err| format!("bind {}: {err}", socket.display()))?;
+    let listener =
+        UnixListener::bind(&socket).map_err(|err| format!("bind {}: {err}", socket.display()))?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
         .map_err(|err| format!("chmod {}: {err}", socket.display()))?;
 
@@ -234,7 +237,10 @@ fn write_error(stream: &mut UnixStream, message: &str) {
     let _ = stream.flush();
 }
 
-fn handle_client(mut stream: UnixStream, tx: &calloop::channel::Sender<Msg>) -> std::io::Result<()> {
+fn handle_client(
+    mut stream: UnixStream,
+    tx: &calloop::channel::Sender<Msg>,
+) -> std::io::Result<()> {
     let euid = unsafe { libc::geteuid() };
     match peer_uid(&stream) {
         Some(uid) if uid == euid => {}
@@ -264,7 +270,13 @@ fn handle_client(mut stream: UnixStream, tx: &calloop::channel::Sender<Msg>) -> 
     };
 
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-    if tx.send(Msg::Command { cmd, reply: reply_tx }).is_err() {
+    if tx
+        .send(Msg::Command {
+            cmd,
+            reply: reply_tx,
+        })
+        .is_err()
+    {
         write_error(&mut stream, "daemon is not running");
         return Ok(());
     }
@@ -287,7 +299,9 @@ mod tests {
     fn parse_commands() {
         assert!(matches!(parse("open\n"), Some(Cmd::Open)));
         assert!(matches!(parse("theme-toggle"), Some(Cmd::ThemeToggle)));
-        assert!(matches!(parse("apply /tmp/a b.jpg"), Some(Cmd::Apply(path)) if path == Path::new("/tmp/a b.jpg")));
+        assert!(
+            matches!(parse("apply /tmp/a b.jpg"), Some(Cmd::Apply(path)) if path == Path::new("/tmp/a b.jpg"))
+        );
         assert!(parse("apply ").is_none());
         assert!(parse("apply ").is_none());
         assert!(parse("nope").is_none());
@@ -299,6 +313,30 @@ mod tests {
         match cmd {
             Cmd::Apply(path) => assert_eq!(path, Path::new(" /tmp/ leading \"quoted\".jpg")),
             _ => panic!("wrong cmd"),
+        }
+    }
+
+    #[test]
+    fn parse_fuzz_no_panic_and_valid() {
+        let alphabet: Vec<char> =
+            "apply open close status theme-toggle quit\\n\\r\\0 /tmp/a.jpg\\tя"
+                .chars()
+                .collect();
+        let mut seed = 0xdead_beef_1234_5678u64;
+        for _ in 0..1000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let len = (seed >> 33) as usize % 80;
+            let mut line = String::new();
+            for _ in 0..len {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                line.push(alphabet[(seed >> 33) as usize % alphabet.len()]);
+            }
+            if let Some(cmd) = parse(&line) {
+                if let Cmd::Apply(path) = cmd {
+                    let text = path.to_string_lossy();
+                    assert!(!text.contains('\0') && !text.contains('\n') && !text.is_empty());
+                }
+            }
         }
     }
 }

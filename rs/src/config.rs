@@ -57,7 +57,11 @@ pub fn runtime_dir() -> Option<PathBuf> {
     }
     let uid = unsafe { libc::getuid() };
     let fallback = PathBuf::from(format!("/run/user/{uid}"));
-    if fallback.is_dir() { Some(fallback) } else { None }
+    if fallback.is_dir() {
+        Some(fallback)
+    } else {
+        None
+    }
 }
 
 pub fn socket_path() -> Option<PathBuf> {
@@ -88,18 +92,35 @@ pub fn cache_thumbs_dir() -> PathBuf {
     cache_dir().join("wallpaper-picker/thumbs-rs")
 }
 
-pub fn log_line(message: &str) {
+pub fn log_event(level: &str, message: &str) {
     let path = log_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
     {
-        let _ = std::io::Write::write_fmt(&mut file, format_args!("{message}\n"));
+        let _ =
+            std::io::Write::write_fmt(&mut file, format_args!("[{level}] {seconds} {message}\n"));
     }
+}
+
+pub fn log_line(message: &str) {
+    log_event("INFO", message);
+}
+
+pub fn log_warn(message: &str) {
+    log_event("WARN", message);
+}
+
+pub fn log_error(message: &str) {
+    log_event("ERROR", message);
 }
 
 /// Minimal TOML-ish reader: returns (section, key, value) for scalar strings.
@@ -117,7 +138,10 @@ fn read_toml_scalars(path: &Path) -> Vec<(String, String, String)> {
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
-            section = line.trim_matches(|c| c == '[' || c == ']').trim().to_string();
+            section = line
+                .trim_matches(|c| c == '[' || c == ']')
+                .trim()
+                .to_string();
             continue;
         }
         let Some((key, rest)) = line.split_once('=') else {
@@ -328,8 +352,10 @@ pub fn validate_wallpaper_path(path: &Path) -> Result<PathBuf, String> {
     if path.as_os_str().is_empty() {
         return Err("empty path".to_string());
     }
-    let canonical = std::fs::canonicalize(path).map_err(|err| format!("{}: {err}", path.display()))?;
-    let root = std::fs::canonicalize(wallpaper_dir()).map_err(|err| format!("wallpaper dir: {err}"))?;
+    let canonical =
+        std::fs::canonicalize(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    let root =
+        std::fs::canonicalize(wallpaper_dir()).map_err(|err| format!("wallpaper dir: {err}"))?;
     if !canonical.starts_with(&root) {
         return Err("path is outside the wallpaper directory".to_string());
     }

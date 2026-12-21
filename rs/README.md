@@ -7,15 +7,16 @@ QML/Quickshell в корне репозитория — legacy fallback, осн�
 
 ```bash
 cd ~/Data/Projects/WallpaperPicker/rs
-nix develop .. --command cargo build --release   # release
-nix develop .. --command cargo test              # unit-тесты
+nix develop .. --command cargo build --release   # release (версия 1.0.0)
+nix develop .. --command cargo test              # 32 unit-теста + golden/perf/fuzz
 ./run.sh toggle|open|close|reload|ping|status|trim|theme-toggle|quit
 ./run.sh apply /abs/path/to/wallpaper.jpg
 ```
 
 `run.sh` только запускает готовый бинарь (release, иначе debug) и передаёт все
 аргументы. Автосборки из скрипта больше нет. На хосте пакет собирается из
-`flake.nix` (`nix build .#default`, `buildRustPackage --locked` с тестами) и
+`flake.nix` (`nix build .#default`, `buildRustPackage --locked` с тестами,
+`flake.lock` обновлён на nixpkgs 23bf328 16.12.2026) и
 устанавливается в Home Manager; демон живёт в systemd user unit
 `wallpaper-picker.service` (`PartOf/After/WantedBy=graphical-session.target`,
 `After/Wants=noctalia.service`, `Restart=on-failure`, `RestartSec=2`, PATH с
@@ -32,8 +33,11 @@ noctalia/fontconfig, `MALLOC_ARENA_MAX=2`), `profile.lua` вызывает
 - Капсула 841×46 (адаптивно сжимается на узких экранах 800×600/720×1280):
   цветовой фильтр (подпись + 10 точек), вид, refresh, random, Light/Dark,
   поиск, закрытие. Под капсулой — строка подсказок хоткеев; у кнопок и точек
-  увеличенные хит-зоны (36 px / ≥24 px), при наведении — тултипы. В поиске
+  увеличенные хит-зоны (36 px / ≥24 px), плавные hover-анимации (120 мс),
+  анимация кольца выбранной точки (180 мс), при наведении — тултипы. В поиске
   есть кнопка очистки `✕`; пока грузятся превью, в подсказке крутится спиннер.
+  `?` открывает панель подсказок, клик/`Esc` её закрывают; toast-ошибки
+  скрываются через 4 с.
 - Coverflow: текущая 900×420 (из полноразмерного кадра), боковые 135×420
   (из превью), скос 30, анимация 110 мс. Сетка: 5 колонок, кэш плиток.
 - Текущие обои отмечены пилюлей `Now` в карусели и сетке.
@@ -46,6 +50,16 @@ noctalia/fontconfig, `MALLOC_ARENA_MAX=2`), `profile.lua` вызывает
 - Применение обоев: Enter (в поиске тоже), проверка пути (канонический файл в
   каталоге обоев), фоновая `noctalia msg wallpaper-set` с таймаутом 3 с;
   ошибка — toast на поверхности, окно остаётся открытым.
+- Поиск: правки показываются сразу, фильтр пересобирается через debounce 100 мс
+  (таймер calloop), выделение мышью/Shift, Ctrl+A/C/X/V/U, словные удаления,
+  лимит 256 символов. После rebuild/filter/reload выбранная плитка остаётся
+  видимой.
+- HiDPI: `scale_factor_changed` берёт `preferred_buffer_scale` (целый 1..4),
+  рендер идёт в физический буфер `width*scale × height*scale`, фон/full-кадры
+  декодируются под физический размер, пул и кэши пересоздаются при смене
+  масштаба/размера; `--scale N` в offscreen CLI проверяет это без Wayland.
+  Дробный `wp_fractional_scale_v1` через SCTK 0.21 не привязан — используется
+  целочисленный preferred scale (композитор сам масштабирует до дробного).
 
 ## Управление
 
@@ -61,8 +75,9 @@ noctalia/fontconfig, `MALLOC_ARENA_MAX=2`), `profile.lua` вызывает
 | `/` | фокус в поиск (работает и на русской раскладке — по физической клавише) |
 | `r` / `⇄` | выбрать случайную обоину в предпросмотре (не применять) |
 | `g` | переключить карусель/сетка |
+| `?` | панель подсказок (работает на русской раскладке) |
 | `Esc` | в поиске: снять выделение/очистить, затем выйти; в списке: закрыть |
-| `←/→`, `Home`/`End`, `Shift+стрелки` | поиск: каретка и выделение; клик в поле ставит каретку по позиции |
+| `←/→`, `Home`/`End`, `Shift+стрелки` | поиск: каретка и выделение; клик ставит каретку по позиции, drag мышью выделяет диапазон |
 | `Ctrl+A/C/X/V/U`, `Ctrl+Backspace/Delete`, `Ctrl+←/→` | поиск: выделить всё, буфер, очистить, удалить слово/перейти по словам (лимит 256 символов) |
 | `Backspace`/`Delete` | поиск: удалить символ/выделение |
 | колесо/тачпад | карусель: вниз = следующая, вверх = предыдущая; сетка: прокрутка (выделение остаётся видимым). Над капсулой колесо игнорируется. Тачпад: 40 px / 80 мс, колесо: 120 / 90 мс |
@@ -111,30 +126,50 @@ noctalia/fontconfig, `MALLOC_ARENA_MAX=2`), `profile.lua` вызывает
   кнопкой Retry/Reset.
 - Классификация: 10 фильтров (All/Red/Orange/Yellow/Green/Cyan/Blue/Purple/
   Pink/Gray), порог хроматичности → Gray; после Refresh категории не теряются.
-- `status` — строка `key=value`: `size`, `visible`, `view`, `items`, `filtered`,
-  `selected`, `current`, `theme`, `busy`, `loading`, `jobs`, `images`,
-  `font_ok`, `format`, `cursor`, `palette_degraded`, `palette_errors`,
-  `scan_error`.
+- `status` — строка `key=value`: `size`, `scale`, `visible`, `view`, `items`,
+  `filtered`, `selected`, `current`, `theme`, `busy`, `loading`, `jobs`,
+  `images`, `font_ok`, `text_cache`, `thumb_errors`, `decode_failed`, `format`,
+  `cursor`, `palette_degraded`, `palette_errors`, `scan_error`.
+- Лог `~/.local/state/wallpaper-picker/daemon.log` — с уровнями `[INFO]`,
+  `[WARN]`, `[ERROR]` и unix-временем.
+- Производительность: кэш глифов/ширин/элизии в `TextRenderer`, кэш карточек и
+  плиток с числовыми id, O(9) `visible_carousel`/hit, переиспользуемый
+  `frame_buf` (без аллокации 8 МБ на кадр), SIMD-swizzle `Argb8888`
+  (AVX2/SSE2), векторный u16 fade, `blit_card` копирует непрозрачные серии
+  строк, prewarm всех видимых карточек, финальный кадр анимации.
+- `scripts/ci.sh` — fmt + clippy (`-D warnings`) + тесты (используется в
+  `.github/workflows/ci.yml`); `scripts/rss-check.sh` — read-only проверка RSS
+  живого systemd-демона (скрыт < 40 МБ, открыт < 180 МБ).
 
 ## Тесты
 
-`nix develop .. --command cargo test` — 22 unit-теста: `Color::hex` (ASCII),
-hue-границы, `elide_middle` (включая узкие ширины), `ipc::parse` (пробелы,
-кавычки), геометрия капсулы на 4 разрешениях, hit-test сетки (под сеткой,
-зазоры, underflow), `rows_visible`, сохранение выбора через пустой фильтр,
-`move_grid` на неполной строке, `visible_carousel` без дублей, классификатор
-(доминирующий цвет/акцент/серый), cover-кроп, клик/очистка поиска, `grid_page`,
-сброс выделения при правке запроса, увеличенные хит-зоны/тултипы, границы слов.
+`nix develop .. --command cargo test` — 32 unit-теста: `Color::hex` (ASCII +
+fuzz), hue-границы, `elide_middle` (узкие ширины + fuzz), `ipc::parse`
+(пробелы/кавычки + fuzz), геометрия капсулы на 4 разрешениях, hit-test сетки
+(под сеткой, зазоры, underflow), `rows_visible`, сохранение выбора через
+пустой фильтр, `move_grid` на неполной строке, `visible_carousel` без дублей
+(включая 8/9), классификатор (доминирующий цвет/акцент/серый), cover-кроп,
+клик/очистка поиска, `grid_page`, сброс выделения при правке запроса,
+увеличенные хит-зоны/тултипы, границы слов, SIMD-swizzle против scalar,
+точность fade, масштабирование canvas 2x, бюджет скорости рендера, бюджет
+RSS тестового процесса, golden PNG (карусель/сетка, пропускаются если в
+окружении нет DejaVu Sans — например в sandbox Nix build). Golden обновить:
+`WP_BLESS_GOLDEN=1 cargo test golden`.
 
 ## Ограничения (актуально)
 
 - Нет кнопки «Применить» в капсуле: применяет Enter (подсказка внизу экрана).
-- Поиск: есть клавиатурное выделение, буфер, Ctrl-шорткаты, словные удаления и
-  клик по позиции; нет выделения мышью/drag и IME. Фильтрация без debounce
-  (на 18 обоях пересборка мгновенная).
-- Нет hover-анимаций, скелетонов, мультимонитора и HiDPI/fractional-scale:
-  `scale_factor_changed` пока no-op, рендер идёт в логическом размере (на
-  текущем экране 1920×1080 scale 1). Нет кропа/расписания/избранного/сортировки.
-- `--bench` не включает SHM-копирование/commit/fade/декоды (см. выше).
+- Поиск: есть выделение мышью/drag, клавиатурное выделение, буфер,
+  Ctrl-шорткаты, словные удаления и клик по позиции; нет IME/виртуальной
+  клавиатуры (SCTK text-input не привязан; DejaVu без CJK fallback).
+- Нет скелетонов; мультимонитор — одна overlay-поверхность на активном выходе
+  (per-monitor выбор/расписание не делались — только по запросу); дробный
+  fractional-scale не привязан (см. HiDPI выше). Нет кропа/расписания/избранного/
+  сортировки/просмотрщика.
+- Нет кэша бара/слоёв и damage regions: каждый кадр рендерится полностью
+  (софтверный tiny-skia, зато 0% CPU в простое); `--bench` включает
+  render+ARGB swizzle, но не SHM attach/commit/fade/декоды (см. выше).
+- Git: remote (GitHub/GitVerse) не создавался — нет доступа/URL; локальные
+  бэкапы-бандлы лежат в `~/Backups/`.
 - QML-версия в корне — legacy fallback (`../run.sh`), не основной рантайм.
 - Сводный аудит и оставшиеся P1/P2 задачи — в `../CRITIQUE.md`.

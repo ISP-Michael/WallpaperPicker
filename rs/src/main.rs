@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use render::{Renderer, Scene};
-use theme::{PaletteSnapshot, CATEGORIES};
+use theme::{CATEGORIES, PaletteSnapshot};
 use ui::{UiState, ViewMode};
 
 const USAGE: &str = "\
@@ -27,21 +27,21 @@ usage:
   wallpaper-picker trim
   wallpaper-picker daemon                 запустить демон на переднем плане
   wallpaper-picker render --out FILE      отрисовать кадр в PNG без Wayland
-                          [--width N] [--height N] [--grid]
+                          [--width N] [--height N] [--scale N] [--grid]
                           [--filter ID] [--query TEXT] [--select N]
                           [--bench N]
 ";
 
 const RENDER_USAGE: &str = "\
 usage: wallpaper-picker render --out FILE
-       [--width N] [--height N] [--grid] [--filter ID]
+       [--width N] [--height N] [--scale N] [--grid] [--filter ID]
        [--query TEXT] [--select N] [--bench N]
 ";
 
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let message = format!("panic: {info}");
-        config::log_line(&message);
+        config::log_error(&message);
         eprintln!("wallpaper-picker: {message}");
     }));
 }
@@ -65,7 +65,7 @@ fn main() {
         "--version" | "-V" => println!("wallpaper-picker {}", env!("CARGO_PKG_VERSION")),
         "daemon" => {
             if let Err(err) = run_daemon() {
-                config::log_line(&format!("daemon error: {err}"));
+                config::log_error(&format!("daemon error: {err}"));
                 eprintln!("wallpaper-picker: {err}");
                 std::process::exit(1);
             }
@@ -92,8 +92,8 @@ fn client_line(args: &[OsString]) -> Result<String, String> {
     };
     let first = first.to_str().ok_or("invalid UTF-8 argument")?;
     match first {
-        "open" | "close" | "toggle" | "ping" | "status" | "reload" | "trim"
-        | "theme-toggle" | "quit" => Ok(first.to_string()),
+        "open" | "close" | "toggle" | "ping" | "status" | "reload" | "trim" | "theme-toggle"
+        | "quit" => Ok(first.to_string()),
         "apply" => {
             if args.len() != 2 {
                 return Err("usage: wallpaper-picker apply <path>".to_string());
@@ -160,7 +160,10 @@ fn run_client(line: &str) {
     }
     let _ = child.kill();
     let _ = child.wait();
-    eprintln!("wallpaper-picker: daemon did not start (see {})", log_path.display());
+    eprintln!(
+        "wallpaper-picker: daemon did not start (see {})",
+        log_path.display()
+    );
     std::process::exit(1);
 }
 
@@ -184,17 +187,18 @@ fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     let qh = event_queue.handle();
 
     let (tx, rx) = calloop::channel::channel();
-    let mut daemon = wayland::Daemon::new(&globals, &qh, tx.clone())?;
-    let server = ipc::serve(tx)?;
     let mut event_loop: calloop::EventLoop<wayland::Daemon> = calloop::EventLoop::try_new()?;
     let handle = event_loop.handle();
+    let mut daemon = wayland::Daemon::new(&globals, &qh, tx.clone(), handle.clone())?;
+    let server = ipc::serve(tx)?;
+    config::log_line("daemon started");
 
     let source = calloop_wayland_source::WaylandSource::new(connection, event_queue);
     handle.insert_source(source, |_, queue, daemon| {
         match queue.dispatch_pending(daemon) {
             Ok(count) => Ok(count),
             Err(err) => {
-                config::log_line(&format!("wayland dispatch failed: {err}"));
+                config::log_error(&format!("wayland dispatch failed: {err}"));
                 eprintln!("wallpaper-picker: wayland dispatch failed: {err}");
                 daemon.request_quit();
                 Ok(0)
@@ -233,11 +237,16 @@ fn take_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, 
 fn render_cli(raw_args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
     let mut args = Vec::new();
     for arg in raw_args {
-        args.push(arg.to_str().ok_or("render: invalid UTF-8 argument")?.to_string());
+        args.push(
+            arg.to_str()
+                .ok_or("render: invalid UTF-8 argument")?
+                .to_string(),
+        );
     }
     let mut out: Option<PathBuf> = None;
     let mut width: u32 = 1920;
     let mut height: u32 = 1080;
+    let mut scale: u32 = 1;
     let mut grid = false;
     let mut query: Option<String> = None;
     let mut filter: Option<String> = None;
@@ -271,6 +280,15 @@ fn render_cli(raw_args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
                     return Err("--height: out of range 1..=8192".into());
                 }
                 height = value;
+            }
+            "--scale" => {
+                let value: u32 = take_value(&args, &mut index, "--scale")?
+                    .parse()
+                    .map_err(|_| "--scale: expected integer")?;
+                if !(1..=4).contains(&value) {
+                    return Err("--scale: out of range 1..=4".into());
+                }
+                scale = value;
             }
             "--grid" => grid = true,
             "--query" => {
@@ -358,10 +376,12 @@ fn render_cli(raw_args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut renderer = Renderer::new();
+    let (physical_w, physical_h) = render::physical_size(width, height, scale as f32);
     let current_image = ui
         .selected_path()
-        .and_then(|path| wallpapers::load_full(&path, width, height).ok());
-    let background = Renderer::build_background(current_image.as_ref(), width, height, &ui.theme);
+        .and_then(|path| wallpapers::load_full(&path, physical_w, physical_h).ok());
+    let background =
+        Renderer::build_background(current_image.as_ref(), physical_w, physical_h, &ui.theme);
     let scene = Scene {
         thumbs: &thumbs,
         current_image: current_image.as_ref(),
@@ -371,11 +391,16 @@ fn render_cli(raw_args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     if let Some(bench) = bench {
-        let _ = renderer.render(width, height, &ui, &scene);
+        let mut shm_backing = vec![0u8; (physical_w as usize) * (physical_h as usize) * 4];
+        let _ = renderer.render_scaled(width, height, scale as f32, &ui, &scene);
         let mut durations = Vec::with_capacity(bench);
         for _ in 0..bench {
             let start = Instant::now();
-            let _ = renderer.render(width, height, &ui, &scene);
+            if let Some(pixmap) = renderer.render_scaled(width, height, scale as f32, &ui, &scene) {
+                if shm_backing.len() == pixmap.data().len() {
+                    render::swizzle_argb(&mut shm_backing, pixmap.data());
+                }
+            }
             durations.push(start.elapsed().as_secs_f64() * 1000.0);
         }
         durations.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -385,7 +410,7 @@ fn render_cli(raw_args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
         let p95 = durations[((durations.len() as f64 * 0.95) as usize).min(durations.len() - 1)];
         let avg: f64 = durations.iter().sum::<f64>() / durations.len() as f64;
         println!(
-            "{} frames, min {:.2} median {:.2} p95 {:.2} max {:.2} avg {:.2} ms/frame ({}x{}, {})",
+            "{} frames, min {:.2} median {:.2} p95 {:.2} max {:.2} avg {:.2} ms/frame (render + ARGB swizzle; {}x{} logical, {}x{} px, scale {}x, {})",
             bench,
             min,
             median,
@@ -394,13 +419,18 @@ fn render_cli(raw_args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
             avg,
             width,
             height,
+            physical_w,
+            physical_h,
+            scale,
             if grid { "grid" } else { "carousel" }
         );
         return Ok(());
     }
 
     let out = out.ok_or("render: --out FILE is required")?;
-    let pixmap = renderer.render(width, height, &ui, &scene).ok_or("render failed")?;
+    let pixmap = renderer
+        .render_scaled(width, height, scale as f32, &ui, &scene)
+        .ok_or("render failed")?;
     if let Some(parent) = Path::new(&out).parent() {
         if !parent.as_os_str().is_empty() {
             let _ = std::fs::create_dir_all(parent);

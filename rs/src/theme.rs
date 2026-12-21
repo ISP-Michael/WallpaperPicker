@@ -150,7 +150,12 @@ pub enum Mode {
 
 impl Mode {
     pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase().as_str() {
+        match value
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "light" => Some(Self::Light),
             "dark" => Some(Self::Dark),
             _ => None,
@@ -440,9 +445,15 @@ mod tests {
 
     #[test]
     fn hex_is_ascii_safe() {
-        assert_eq!(Color::hex("#ff00aa", 255), Some(Color::new(255, 0, 170, 255)));
+        assert_eq!(
+            Color::hex("#ff00aa", 255),
+            Some(Color::new(255, 0, 170, 255))
+        );
         assert_eq!(Color::hex("aéabc", 255), None);
-        assert_eq!(Color::hex("#ff00aaff", 255), Some(Color::new(255, 0, 170, 255)));
+        assert_eq!(
+            Color::hex("#ff00aaff", 255),
+            Some(Color::new(255, 0, 170, 255))
+        );
         assert_eq!(Color::hex("#gggggg", 255), None);
     }
 
@@ -459,5 +470,24 @@ mod tests {
         assert_eq!(category_for_hue(320.0), 8);
         assert_eq!(category_for_hsv(300.0, 0.02, 0.5), 9);
         assert_eq!(category_for_hsv(300.0, 0.5, 0.05), 9);
+    }
+
+    #[test]
+    fn hex_fuzz_no_panic() {
+        let alphabet: Vec<char> = "0123456789abcdefABCDEF#gя🎨 \t".chars().collect();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..1000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let len = (seed >> 33) as usize % 20;
+            let mut value = String::new();
+            for _ in 0..len {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                value.push(alphabet[(seed >> 33) as usize % alphabet.len()]);
+            }
+            if let Some(color) = Color::hex(&value, 200) {
+                assert!(value.trim().trim_start_matches('#').is_ascii());
+                let _ = color.to_skia();
+            }
+        }
     }
 }
