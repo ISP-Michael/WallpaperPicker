@@ -8,7 +8,7 @@ QML/Quickshell в корне репозитория — legacy fallback, осн�
 ```bash
 cd ~/Data/Projects/WallpaperPicker/rs
 nix develop .. --command cargo build --release   # release (версия 1.0.0)
-nix develop .. --command cargo test              # 32 unit-теста + golden/perf/fuzz
+nix develop .. --command cargo test              # 39 тестов: unit + golden/perf/fuzz/layered
 ./run.sh toggle|open|close|reload|ping|status|trim|theme-toggle|quit
 ./run.sh apply /abs/path/to/wallpaper.jpg
 ```
@@ -40,7 +40,13 @@ noctalia/fontconfig, `MALLOC_ARENA_MAX=2`), `profile.lua` вызывает
   скрываются через 4 с.
 - Coverflow: текущая 900×420 (из полноразмерного кадра), боковые 135×420
   (из превью), скос 30, анимация 110 мс. Сетка: 5 колонок, кэш плиток.
-- Текущие обои отмечены пилюлей `Now` в карусели и сетке.
+- Текущие обои отмечены пилюлей `Now` в карусели и сетке; избранные — звёздочкой `★`.
+- Библиотека (`f` — избранное, `s` — сортировка, `t` — теги): хранится в
+  `~/.local/state/wallpaper-picker/library.json` (favorites по имени файла, tags
+  нормализуются в нижний регистр, до 16 тегов по 24 символа, sort: name /
+  name_desc / recent / favorites). Теги и избранное доступны в поиске:
+  `#tag` (все теги через AND), `#fav`/`is:fav`; обычный текст ищет по имени.
+  Звёздочка рисуется на карточке/плитке, число избранных — в подсказке.
 - Светлая/тёмная тема: цвета из `~/.config/noctalia/palettes/current.json`
   (13 ролей), режим — из `~/.local/state/noctalia/settings.toml` (`[theme] mode`),
   fallback — `config.toml`. Переключение: сразу точная ветка target из
@@ -54,12 +60,15 @@ noctalia/fontconfig, `MALLOC_ARENA_MAX=2`), `profile.lua` вызывает
   (таймер calloop), выделение мышью/Shift, Ctrl+A/C/X/V/U, словные удаления,
   лимит 256 символов. После rebuild/filter/reload выбранная плитка остаётся
   видимой.
-- HiDPI: `scale_factor_changed` берёт `preferred_buffer_scale` (целый 1..4),
-  рендер идёт в физический буфер `width*scale × height*scale`, фон/full-кадры
-  декодируются под физический размер, пул и кэши пересоздаются при смене
-  масштаба/размера; `--scale N` в offscreen CLI проверяет это без Wayland.
-  Дробный `wp_fractional_scale_v1` через SCTK 0.21 не привязан — используется
-  целочисленный preferred scale (композитор сам масштабирует до дробного).
+- HiDPI/дробный масштаб: привязаны `wp_fractional_scale_manager_v1` +
+  `wp_viewporter` (SCTK reexports protocols); `wp_fractional_scale_v1.preferred_scale`
+  задаёт `render_scale = scale120/120` (0.5..4.0), буфер рендерится в
+  `round(width*scale) × round(height*scale)`, viewport растягивает его на
+  логический размер `width × height` (buffer_scale=1), фон/full-кадры
+  декодируются под физический размер, пул/кэши пересоздаются при смене
+  масштаба/размера. Если fractional/viewporter недоступны — fallback на
+  целочисленный `preferred_buffer_scale`/`scale_factor_changed`.
+  Offscreen `--scale 1.5` проверяет дробный путь без Wayland.
 
 ## Управление
 
@@ -76,6 +85,10 @@ noctalia/fontconfig, `MALLOC_ARENA_MAX=2`), `profile.lua` вызывает
 | `r` / `⇄` | выбрать случайную обоину в предпросмотре (не применять) |
 | `g` | переключить карусель/сетка |
 | `?` | панель подсказок (работает на русской раскладке) |
+| `f` | добавить/убрать избранное (★) |
+| `s` | сортировка: A-Z → Z-A → recent → favorites first |
+| `t` | редактор тегов выбранных обоев (Enter — сохранить, Esc — отмена) |
+| `#tag` / `#fav` в поиске | фильтр по тегам (AND) / только избранные |
 | `Esc` | в поиске: снять выделение/очистить, затем выйти; в списке: закрыть |
 | `←/→`, `Home`/`End`, `Shift+стрелки` | поиск: каретка и выделение; клик ставит каретку по позиции, drag мышью выделяет диапазон |
 | `Ctrl+A/C/X/V/U`, `Ctrl+Backspace/Delete`, `Ctrl+←/→` | поиск: выделить всё, буфер, очистить, удалить слово/перейти по словам (лимит 256 символов) |
@@ -84,7 +97,7 @@ noctalia/fontconfig, `MALLOC_ARENA_MAX=2`), `profile.lua` вызывает
 | клик вне контента | закрыть; клик в зазор/поле сетки или в полосу карусели — no-op |
 
 Повтор клавиш: навигация/редактирование повторяются, одноразовые команды
-(`r`, `g`, `/`, `Esc`, `Enter`) игнорируют repeat.
+(`r`, `g`, `/`, `?`, `f`, `s`, `t`, `Esc`, `Enter`) игнорируют repeat; физические коды `f/s/t/r/g///h/j/k/l` не зависят от раскладки.
 
 ## Проверка без вывода окна
 
@@ -94,12 +107,14 @@ noctalia/fontconfig, `MALLOC_ARENA_MAX=2`), `profile.lua` вызывает
 ./target/release/wallpaper-picker render --filter red --out /tmp/wp-red.png
 ./target/release/wallpaper-picker render --query blue --out /tmp/wp-blue.png
 ./target/release/wallpaper-picker render --select 8 --out /tmp/wp-8.png
+./target/release/wallpaper-picker render --scale 1.5 --out /tmp/wp-15.png
 ./target/release/wallpaper-picker render --bench 100 [--grid]   # без --out
 ```
 
-`--bench` печатает min/median/p95/max/avg для тёплого `Renderer::render`
-(без SHM-копирования, fade и декодов). CLI использует тот же пайплайн:
-`render` читает палитру/настройки из файлов, не запускает `noctalia`.
+`--bench` печатает min/median/p95/max/avg для тёплого `Renderer::render_scaled`
++ ARGB-swizzle (без SHM attach/commit, fade и декодов) и печатает логический/
+физический размер и масштаб. CLI использует тот же пайплайн: `render` читает
+палитру/настройки из файлов, не запускает `noctalia`.
 
 ## Обои и кэш
 
@@ -126,10 +141,11 @@ noctalia/fontconfig, `MALLOC_ARENA_MAX=2`), `profile.lua` вызывает
   кнопкой Retry/Reset.
 - Классификация: 10 фильтров (All/Red/Orange/Yellow/Green/Cyan/Blue/Purple/
   Pink/Gray), порог хроматичности → Gray; после Refresh категории не теряются.
-- `status` — строка `key=value`: `size`, `scale`, `visible`, `view`, `items`,
-  `filtered`, `selected`, `current`, `theme`, `busy`, `loading`, `jobs`,
-  `images`, `font_ok`, `text_cache`, `thumb_errors`, `decode_failed`, `format`,
-  `cursor`, `palette_degraded`, `palette_errors`, `scan_error`.
+- `status` — строка `key=value`: `size`, `scale`, `render_scale`, `fractional`,
+  `visible`, `view`, `items`, `filtered`, `selected`, `current`, `theme`,
+  `busy`, `loading`, `jobs`, `images`, `font_ok`, `text_cache`, `thumb_errors`,
+  `decode_failed`, `format`, `cursor`, `sort`, `favorites`, `tags`, `damage`,
+  `palette_degraded`, `palette_errors`, `scan_error`.
 - Лог `~/.local/state/wallpaper-picker/daemon.log` — с уровнями `[INFO]`,
   `[WARN]`, `[ERROR]` и unix-временем.
 - Производительность: кэш глифов/ширин/элизии в `TextRenderer`, кэш карточек и
@@ -137,13 +153,22 @@ noctalia/fontconfig, `MALLOC_ARENA_MAX=2`), `profile.lua` вызывает
   `frame_buf` (без аллокации 8 МБ на кадр), SIMD-swizzle `Argb8888`
   (AVX2/SSE2), векторный u16 fade, `blit_card` копирует непрозрачные серии
   строк, prewarm всех видимых карточек, финальный кадр анимации.
+- Слои/damage regions: `content_cache` (фон+контент) + `bar_cache` (полоса
+  капсулы с offset-guard) переиспользуются, пока их `ContentKey`/`BarKey`
+  совпадают; для hover/поиска/тоста/спиннера перерисовываются только
+  повреждённые прямоугольники (bar, hint, tooltip, toast), в SHM копируются
+  только они и вызывается `damage_buffer` на каждый; при анимации/модалках/
+  смене контента — полный кадр. Отключить слойный путь рантайм-флагом:
+  `WP_DAMAGE=0` (или `WALLPAPER_PICKER_DAMAGE=0`) — всегда полный рендер;
+  текущий режим виден в `status` как `damage=on/off`. Эквивалентность
+  слоёного и полного кадра проверяется unit-тестом (допуск ≤2 по каналу).
 - `scripts/ci.sh` — fmt + clippy (`-D warnings`) + тесты (используется в
   `.github/workflows/ci.yml`); `scripts/rss-check.sh` — read-only проверка RSS
   живого systemd-демона (скрыт < 40 МБ, открыт < 180 МБ).
 
 ## Тесты
 
-`nix develop .. --command cargo test` — 32 unit-теста: `Color::hex` (ASCII +
+`nix develop .. --command cargo test` — 39 тестов: `Color::hex` (ASCII +
 fuzz), hue-границы, `elide_middle` (узкие ширины + fuzz), `ipc::parse`
 (пробелы/кавычки + fuzz), геометрия капсулы на 4 разрешениях, hit-test сетки
 (под сеткой, зазоры, underflow), `rows_visible`, сохранение выбора через
@@ -153,23 +178,24 @@ fuzz), hue-границы, `elide_middle` (узкие ширины + fuzz), `ipc
 увеличенные хит-зоны/тултипы, границы слов, SIMD-swizzle против scalar,
 точность fade, масштабирование canvas 2x, бюджет скорости рендера, бюджет
 RSS тестового процесса, golden PNG (карусель/сетка, пропускаются если в
-окружении нет DejaVu Sans — например в sandbox Nix build). Golden обновить:
-`WP_BLESS_GOLDEN=1 cargo test golden`.
+окружении нет DejaVu Sans — например в sandbox Nix build), нормализация тегов/
+сортировки/избранного, фильтры `#tag`/`#fav`, layered vs full рендер и
+fallback `damage_enabled=false`. Golden обновить: `WP_BLESS_GOLDEN=1 cargo test golden`.
 
 ## Ограничения (актуально)
 
 - Нет кнопки «Применить» в капсуле: применяет Enter (подсказка внизу экрана).
 - Поиск: есть выделение мышью/drag, клавиатурное выделение, буфер,
   Ctrl-шорткаты, словные удаления и клик по позиции; нет IME/виртуальной
-  клавиатуры (SCTK text-input не привязан; DejaVu без CJK fallback).
+  клавиатуры (SCTK text-input не привязан; DejaVu без CJK fallback; на ноутбуке
+  с физической клавиатурой и без тачскрина on-screen клавиатура не нужна).
 - Нет скелетонов; мультимонитор — одна overlay-поверхность на активном выходе
-  (per-monitor выбор/расписание не делались — только по запросу); дробный
-  fractional-scale не привязан (см. HiDPI выше). Нет кропа/расписания/избранного/
-  сортировки/просмотрщика.
-- Нет кэша бара/слоёв и damage regions: каждый кадр рендерится полностью
-  (софтверный tiny-skia, зато 0% CPU в простое); `--bench` включает
-  render+ARGB swizzle, но не SHM attach/commit/fade/декоды (см. выше).
-- Git: remote (GitHub/GitVerse) не создавался — нет доступа/URL; локальные
-  бэкапы-бандлы лежат в `~/Backups/`.
+  (per-monitor выбор/расписание не делались — только по запросу); расписание
+  (автосмена обоев по таймеру) и просмотрщик не делались. Кроп/сортировка/теги/
+  избранное — есть; теги редактируются по одной обоина через `t`.
+- `--bench` включает render+ARGB swizzle, но не SHM attach/commit/fade/декоды
+  (см. выше); софтверный tiny-skia остаётся (0% CPU в простое).
+- Git: `origin` — https://github.com/ISP-Michael/WallpaperPicker (публичный);
+  локальный бандл-бэкап — `~/Backups/wallpaper-picker-*.bundle`.
 - QML-версия в корне — legacy fallback (`../run.sh`), не основной рантайм.
 - Сводный аудит и оставшиеся P1/P2 задачи — в `../CRITIQUE.md`.

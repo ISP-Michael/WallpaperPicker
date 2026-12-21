@@ -37,12 +37,21 @@ use wayland_client::{
 use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
     Shape, WpCursorShapeDeviceV1,
 };
+use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+    wp_fractional_scale_v1::{Event as FractionalScaleEvent, WpFractionalScaleV1},
+};
+use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::{
+    wp_viewport::WpViewport,
+    wp_viewporter::WpViewporter,
+};
 
 use crate::config;
 use crate::ipc::{Cmd, Msg, ThumbEntry};
+use crate::library::Library;
 use crate::render::Renderer;
 use crate::theme::{Mode, PaletteSnapshot};
-use crate::ui::{Focus, Frame, Hover, UiState, ViewMode};
+use crate::ui::{Focus, Frame, Hover, TagEdit, UiState, ViewMode};
 use crate::wallpapers;
 
 pub struct Daemon {
@@ -62,7 +71,13 @@ pub struct Daemon {
     width: u32,
     height: u32,
     scale: i32,
+    scale120: u32,
+    fractional_received: bool,
     fallback: (u32, u32),
+    fractional_manager: Option<WpFractionalScaleManagerV1>,
+    viewporter: Option<WpViewporter>,
+    fractional_scale: Option<WpFractionalScaleV1>,
+    viewport: Option<WpViewport>,
     visible: bool,
     configured: bool,
 
@@ -89,6 +104,7 @@ pub struct Daemon {
     frame_buf: Option<Pixmap>,
     trace: bool,
     palette: PaletteSnapshot,
+    library: Library,
     theme_job: Option<String>,
     apply_job: Option<(PathBuf, Option<Sender<String>>)>,
     thumbs_gen: u64,
@@ -220,10 +236,18 @@ impl Daemon {
             wl_shm::Format::Argb8888
         };
         let cursor_shape = CursorShapeManager::bind(globals, qh).ok();
+        let fractional_manager = globals
+            .bind::<WpFractionalScaleManagerV1, Self, ()>(qh, 1..=1, ())
+            .ok();
+        let viewporter = globals.bind::<WpViewporter, Self, ()>(qh, 1..=1, ()).ok();
 
         let palette = PaletteSnapshot::load();
+        let library = Library::load();
         let mut ui = UiState::new();
         ui.theme = palette.active();
+        ui.favorites = library.favorites.clone();
+        ui.tags = library.tags.clone();
+        ui.sort = library.sort;
 
         let mut daemon = Self {
             registry_state: RegistryState::new(globals),
@@ -241,7 +265,13 @@ impl Daemon {
             width: 0,
             height: 0,
             scale: 1,
+            scale120: 120,
+            fractional_received: false,
             fallback: (1920, 1080),
+            fractional_manager,
+            viewporter,
+            fractional_scale: None,
+            viewport: None,
             visible: false,
             configured: false,
             keyboard: None,
@@ -266,6 +296,7 @@ impl Daemon {
             frame_buf: None,
             trace: std::env::var_os("WP_TRACE").is_some(),
             palette,
+            library,
             theme_job: None,
             apply_job: None,
             thumbs_gen: 0,
@@ -351,10 +382,12 @@ impl Daemon {
             + usize::from(self.bg_job.is_some())
             + usize::from(self.full_job.is_some());
         format!(
-            "size={}x{} scale={} visible={} view={} items={} filtered={} selected={} current={} theme={} busy={} loading={} jobs={} images={} font_ok={} text_cache={} thumb_errors={} decode_failed={} format={:?} cursor={} palette_degraded={} palette_errors={} scan_error={}",
+            "size={}x{} scale={} render_scale={:.2} fractional={} visible={} view={} items={} filtered={} selected={} current={} theme={} busy={} loading={} jobs={} images={} font_ok={} text_cache={} thumb_errors={} decode_failed={} format={:?} cursor={} sort={} favorites={} tags={} damage={} palette_degraded={} palette_errors={} scan_error={}",
             self.width,
             self.height,
             self.scale,
+            self.render_scale(),
+            self.fractional_scale.is_some(),
             self.visible,
             match self.ui.view {
                 ViewMode::Carousel => "carousel",
@@ -379,6 +412,14 @@ impl Daemon {
             self.full_failed.len(),
             self.shm_format,
             self.cursor_shape.is_some(),
+            self.ui.sort.as_str(),
+            self.ui.favorites.len(),
+            self.library.tag_count(),
+            if self.renderer.damage_enabled() {
+                "on"
+            } else {
+                "off"
+            },
             self.palette.degraded,
             self.palette.errors.len(),
             self.ui.scan_error.is_some()
@@ -499,6 +540,13 @@ impl Daemon {
         self.configured = false;
         self.frame_buf = None;
         self.search_drag = None;
+        if let Some(viewport) = self.viewport.take() {
+            viewport.destroy();
+        }
+        if let Some(fractional) = self.fractional_scale.take() {
+            fractional.destroy();
+            self.fractional_received = false;
+        }
         self.frame_pending = false;
         self.needs_redraw = true;
         self.search_gen += 1;
@@ -820,8 +868,40 @@ impl Daemon {
         }
     }
 
+    fn render_scale(&self) -> f32 {
+        if self.fractional_scale.is_some() {
+            (self.scale120 as f32 / 120.0).clamp(0.5, 4.0)
+        } else {
+            self.scale as f32
+        }
+    }
+
     fn physical_size(&self) -> (u32, u32) {
-        crate::render::physical_size(self.width.max(1), self.height.max(1), self.scale as f32)
+        crate::render::physical_size(self.width.max(1), self.height.max(1), self.render_scale())
+    }
+
+    fn on_fractional_scale(&mut self, scale120: u32) {
+        let scale120 = scale120.clamp(30, 480);
+        self.fractional_received = true;
+        if scale120 == self.scale120 {
+            return;
+        }
+        self.scale120 = scale120;
+        self.renderer.clear_cache();
+        self.card_anim.clear();
+        self.background_fade = None;
+        self.background = None;
+        self.bg_job = None;
+        self.bg_gen += 1;
+        self.full_job = None;
+        self.full_gen += 1;
+        self.images.clear();
+        self.full_failed.clear();
+        if self.visible && self.width > 0 && self.height > 0 {
+            self.prepare_initial_background();
+            self.needs_redraw = true;
+            self.schedule_redraw();
+        }
     }
 
     fn remember_output(&mut self, output: &wl_output::WlOutput) {
@@ -851,7 +931,21 @@ impl Daemon {
         layer.set_exclusive_zone(-1);
         layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
         layer.set_size(0, 0);
-        layer.wl_surface().set_buffer_scale(self.scale);
+        if let Some(manager) = &self.fractional_manager {
+            let fractional = manager.get_fractional_scale(layer.wl_surface(), &self.qh, ());
+            self.fractional_scale = Some(fractional);
+            self.fractional_received = false;
+        }
+        if let Some(viewporter) = &self.viewporter {
+            let viewport = viewporter.get_viewport(layer.wl_surface(), &self.qh, ());
+            self.viewport = Some(viewport);
+        }
+        let buffer_scale = if self.fractional_scale.is_some() {
+            1
+        } else {
+            self.scale
+        };
+        layer.wl_surface().set_buffer_scale(buffer_scale);
         layer.commit();
         self.layer = Some(layer);
         self.configured = false;
@@ -867,7 +961,7 @@ impl Daemon {
             let (pw, ph) = crate::render::physical_size(
                 self.fallback.0.max(1),
                 self.fallback.1.max(1),
-                self.scale as f32,
+                self.render_scale(),
             );
             let capacity = (pw as usize)
                 .saturating_mul(ph as usize)
@@ -1287,7 +1381,7 @@ impl Daemon {
             self.renderer.prewarm_cards(
                 self.width,
                 self.height,
-                self.scale as f32,
+                self.render_scale(),
                 &self.ui,
                 &self.thumbs,
                 current_arc.as_deref(),
@@ -1300,6 +1394,7 @@ impl Daemon {
         let width = self.width;
         let height = self.height;
         let (physical_w, physical_h) = self.physical_size();
+        let render_scale = self.render_scale();
         let stride = (physical_w.saturating_mul(4)) as i32;
         let background = self.background.as_ref().map(|layer| layer.pixmap.as_ref());
         let fade_elapsed = self
@@ -1322,12 +1417,17 @@ impl Daemon {
             .ui
             .selected_path()
             .and_then(|path| self.images.get(&path).cloned());
+        let card_animating = self
+            .card_anim
+            .values()
+            .any(|animation| animation.running(Instant::now()));
         let scene = crate::render::Scene {
             thumbs: &self.thumbs,
             current_image: current_arc.as_deref(),
             background,
             background_fade: fade,
             card_x: Some(&card_x),
+            animating: card_animating,
         };
         if self
             .frame_buf
@@ -1341,19 +1441,31 @@ impl Daemon {
             self.frame_pending = false;
             return;
         };
-        if !self.renderer.draw_scaled(
-            frame_buf,
-            width,
-            height,
-            self.scale as f32,
-            &self.ui,
-            &scene,
-        ) {
+        let update =
+            self.renderer
+                .render_layered(frame_buf, width, height, render_scale, &self.ui, &scene);
+        let Some(update) = update else {
             self.frame_pending = false;
             eprintln!("wallpaper-picker: render failed");
             config::log_error("render failed");
             return;
-        }
+        };
+        let damage_rects = match update {
+            crate::render::FrameUpdate::Full => vec![crate::render::DamageRect {
+                x: 0,
+                y: 0,
+                w: physical_w,
+                h: physical_h,
+            }],
+            crate::render::FrameUpdate::Rects(rects) => rects,
+            crate::render::FrameUpdate::Unchanged => {
+                if fade_elapsed >= Duration::from_millis(200) {
+                    self.background_fade = None;
+                }
+                self.instant = false;
+                return;
+            }
+        };
 
         if fade_elapsed >= Duration::from_millis(200) {
             self.background_fade = None;
@@ -1394,10 +1506,26 @@ impl Daemon {
             return;
         };
 
-        if self.shm_format == wl_shm::Format::Abgr8888 {
-            canvas.copy_from_slice(frame_buf.data());
+        let swizzle = self.shm_format != wl_shm::Format::Abgr8888;
+        let full_damage = damage_rects.len() == 1
+            && damage_rects[0].x == 0
+            && damage_rects[0].y == 0
+            && damage_rects[0].w == physical_w
+            && damage_rects[0].h == physical_h;
+        if full_damage {
+            if swizzle {
+                crate::render::swizzle_argb(canvas, frame_buf.data());
+            } else {
+                canvas.copy_from_slice(frame_buf.data());
+            }
         } else {
-            crate::render::swizzle_argb(canvas, frame_buf.data());
+            crate::render::copy_damage_to_shm(
+                canvas,
+                frame_buf.data(),
+                physical_w,
+                &damage_rects,
+                swizzle,
+            );
         }
 
         let Some(layer) = self.layer.as_ref() else {
@@ -1405,8 +1533,22 @@ impl Daemon {
             return;
         };
         let surface = layer.wl_surface();
-        surface.set_buffer_scale(self.scale);
-        surface.damage_buffer(0, 0, physical_w as i32, physical_h as i32);
+        if self.fractional_scale.is_some() {
+            surface.set_buffer_scale(1);
+            if let Some(viewport) = &self.viewport {
+                viewport.set_source(0.0, 0.0, physical_w as f64, physical_h as f64);
+                viewport.set_destination(self.width as i32, self.height as i32);
+            }
+        } else {
+            surface.set_buffer_scale(self.scale);
+        }
+        if full_damage {
+            surface.damage_buffer(0, 0, physical_w as i32, physical_h as i32);
+        } else {
+            for rect in &damage_rects {
+                surface.damage_buffer(rect.x as i32, rect.y as i32, rect.w as i32, rect.h as i32);
+            }
+        }
         if buffer.attach_to(surface).is_err() {
             eprintln!("wallpaper-picker: could not attach buffer");
             self.frame_pending = false;
@@ -1803,6 +1945,10 @@ impl Daemon {
         if !self.visible {
             return;
         }
+        if self.ui.tag_edit.is_some() {
+            self.on_key_tag(event, repeat);
+            return;
+        }
         if self.ui.show_help && event.keysym == Keysym::Escape && !repeat {
             self.ui.show_help = false;
             self.schedule_redraw();
@@ -1998,6 +2144,135 @@ impl Daemon {
         }
     }
 
+    fn refresh_library_views(&mut self, keep: Option<PathBuf>) {
+        self.ui.favorites = self.library.favorites.clone();
+        self.ui.tags = self.library.tags.clone();
+        self.ui.sort = self.library.sort;
+        self.ui.rebuild(keep);
+        let frame = self.ui.frame(self.width.max(1), self.height.max(1));
+        if self.ui.view == ViewMode::Grid {
+            self.ui.ensure_grid_visible(&frame.grid);
+        }
+        self.after_filter_change();
+    }
+
+    fn open_tag_editor(&mut self) {
+        let Some(item) = self.ui.selected_item().cloned() else {
+            return;
+        };
+        let tags = self.library.tags_for(&item.name).join(", ");
+        let caret = tags.chars().count();
+        self.ui.tag_edit = Some(TagEdit {
+            name: item.name,
+            input: tags,
+            caret,
+        });
+        self.ui.focus = Focus::List;
+        self.schedule_redraw();
+    }
+
+    fn on_key_tag(&mut self, event: KeyEvent, repeat: bool) {
+        if event.keysym == Keysym::Escape {
+            if !repeat {
+                self.ui.tag_edit = None;
+                self.schedule_redraw();
+            }
+            return;
+        }
+        if event.keysym == Keysym::Return || event.keysym == Keysym::KP_Enter {
+            if repeat {
+                return;
+            }
+            let Some(edit) = self.ui.tag_edit.take() else {
+                return;
+            };
+            self.library.set_tags(&edit.name, &edit.input);
+            if let Err(err) = self.library.save() {
+                self.show_message(format!("Could not save tags: {err}"));
+            }
+            let keep = self.ui.selected_path();
+            self.refresh_library_views(keep);
+            self.show_message(format!("Tags saved: {}", edit.name));
+            return;
+        }
+        let len = self
+            .ui
+            .tag_edit
+            .as_ref()
+            .map(|edit| edit.input.chars().count())
+            .unwrap_or(0);
+        if self.ctrl {
+            if matches!(event.keysym, Keysym::u | Keysym::U) {
+                if let Some(edit) = self.ui.tag_edit.as_mut() {
+                    edit.input.clear();
+                    edit.caret = 0;
+                }
+                self.schedule_redraw();
+            }
+            return;
+        }
+        if self.alt {
+            return;
+        }
+        let mut changed = false;
+        if let Some(edit) = self.ui.tag_edit.as_mut() {
+            let caret = edit.caret.min(len);
+            match event.keysym {
+                Keysym::Left => {
+                    edit.caret = caret.saturating_sub(1);
+                }
+                Keysym::Right => {
+                    edit.caret = (caret + 1).min(len);
+                }
+                Keysym::Home => {
+                    edit.caret = 0;
+                }
+                Keysym::End => {
+                    edit.caret = len;
+                }
+                Keysym::BackSpace => {
+                    if caret > 0 {
+                        let mut chars: Vec<char> = edit.input.chars().collect();
+                        chars.remove(caret - 1);
+                        edit.input = chars.into_iter().collect();
+                        edit.caret = caret - 1;
+                        changed = true;
+                    }
+                }
+                Keysym::Delete => {
+                    if caret < len {
+                        let mut chars: Vec<char> = edit.input.chars().collect();
+                        chars.remove(caret);
+                        edit.input = chars.into_iter().collect();
+                        changed = true;
+                    }
+                }
+                _ => {
+                    if let Some(text) = &event.utf8 {
+                        let filtered: String = text.chars().filter(|ch| !ch.is_control()).collect();
+                        if !filtered.is_empty() && len < 160 {
+                            let take = (160 - len).min(filtered.chars().count());
+                            let mut chars: Vec<char> = edit.input.chars().collect();
+                            let insert: Vec<char> = filtered.chars().take(take).collect();
+                            chars.splice(caret..caret, insert.iter().copied());
+                            edit.input = chars.into_iter().collect();
+                            edit.caret = caret + insert.len();
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if changed
+            || !matches!(
+                event.keysym,
+                Keysym::Left | Keysym::Right | Keysym::Home | Keysym::End
+            )
+        {
+            self.schedule_redraw();
+        }
+    }
+
     fn on_key_list(&mut self, event: KeyEvent, repeat: bool) {
         let frame = self.ui.frame(self.width.max(1), self.height.max(1));
         let cols = frame.grid.cols;
@@ -2108,6 +2383,9 @@ impl Daemon {
                 36 => key = Some('j'),
                 37 => key = Some('k'),
                 38 => key = Some('l'),
+                33 => key = Some('f'),
+                31 => key = Some('s'),
+                20 => key = Some('t'),
                 _ => {}
             }
         }
@@ -2144,6 +2422,43 @@ impl Daemon {
                 }
                 self.ui.show_help = !self.ui.show_help;
                 self.schedule_redraw();
+            }
+            'f' => {
+                if repeat {
+                    return;
+                }
+                let Some(item) = self.ui.selected_item().cloned() else {
+                    return;
+                };
+                let added = self.library.toggle_favorite(&item.name);
+                if let Err(err) = self.library.save() {
+                    self.show_message(format!("Could not save favorites: {err}"));
+                }
+                let keep = self.ui.selected_path();
+                self.refresh_library_views(keep);
+                self.show_message(if added {
+                    format!("★ Added to favorites: {}", item.name)
+                } else {
+                    format!("Removed from favorites: {}", item.name)
+                });
+            }
+            's' => {
+                if repeat {
+                    return;
+                }
+                self.library.sort = self.library.sort.next();
+                if let Err(err) = self.library.save() {
+                    self.show_message(format!("Could not save sort: {err}"));
+                }
+                let keep = self.ui.selected_path();
+                self.refresh_library_views(keep);
+                self.show_message(format!("Sort: {}", self.library.sort.label()));
+            }
+            't' => {
+                if repeat {
+                    return;
+                }
+                self.open_tag_editor();
             }
             'h' => {
                 if self.ui.view == ViewMode::Carousel {
@@ -2183,6 +2498,9 @@ impl Daemon {
 
     fn on_click(&mut self, x: f32, y: f32) {
         if !self.visible {
+            return;
+        }
+        if self.ui.tag_edit.is_some() {
             return;
         }
         if self.ui.show_help {
@@ -2401,6 +2719,31 @@ impl CompositorHandler for Daemon {
             return;
         }
         let factor = new_factor.clamp(1, 4);
+        if self.fractional_scale.is_some() {
+            self.scale = factor;
+            if !self.fractional_received {
+                let target = factor as u32 * 120;
+                if target != self.scale120 {
+                    self.scale120 = target;
+                    self.renderer.clear_cache();
+                    self.card_anim.clear();
+                    self.background_fade = None;
+                    self.background = None;
+                    self.bg_job = None;
+                    self.bg_gen += 1;
+                    self.full_job = None;
+                    self.full_gen += 1;
+                    self.images.clear();
+                    self.full_failed.clear();
+                    if self.visible && self.width > 0 && self.height > 0 {
+                        self.prepare_initial_background();
+                        self.needs_redraw = true;
+                        self.schedule_redraw();
+                    }
+                }
+            }
+            return;
+        }
         if factor == self.scale {
             return;
         }
@@ -2799,6 +3142,57 @@ impl PointerHandler for Daemon {
 impl ShmHandler for Daemon {
     fn shm_state(&mut self) -> &mut Shm {
         &mut self.shm
+    }
+}
+
+impl wayland_client::Dispatch<WpFractionalScaleManagerV1, ()> for Daemon {
+    fn event(
+        _: &mut Self,
+        _: &WpFractionalScaleManagerV1,
+        _: <WpFractionalScaleManagerV1 as wayland_client::Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl wayland_client::Dispatch<WpViewporter, ()> for Daemon {
+    fn event(
+        _: &mut Self,
+        _: &WpViewporter,
+        _: <WpViewporter as wayland_client::Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl wayland_client::Dispatch<WpViewport, ()> for Daemon {
+    fn event(
+        _: &mut Self,
+        _: &WpViewport,
+        _: <WpViewport as wayland_client::Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl wayland_client::Dispatch<WpFractionalScaleV1, ()> for Daemon {
+    fn event(
+        state: &mut Self,
+        _: &WpFractionalScaleV1,
+        event: <WpFractionalScaleV1 as wayland_client::Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let FractionalScaleEvent::PreferredScale { scale } = event {
+            state.on_fractional_scale(scale);
+        }
     }
 }
 

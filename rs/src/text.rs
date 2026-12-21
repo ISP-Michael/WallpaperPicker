@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
 use tiny_skia::Pixmap;
 
-use crate::render::current_scale;
+use crate::render::{current_offset, current_scale};
 use crate::theme::Color;
 
 #[derive(Clone, Copy)]
@@ -31,10 +31,10 @@ struct GlyphKey {
 }
 
 struct CachedGlyph {
-    min_x: f32,
-    min_y: f32,
-    left: i32,
-    top: i32,
+    rel_min_x: f32,
+    rel_min_y: f32,
+    left_rel: i32,
+    top_rel: i32,
     w: usize,
     h: usize,
     coverage: Vec<f32>,
@@ -217,10 +217,18 @@ impl TextRenderer {
         }
         let scale = PxScale::from(size_px);
         let scaled = font.as_scaled(scale);
-        let mut caret = x * factor;
-        let baseline_px = baseline * factor;
+        let (off_x, off_y) = current_offset();
+        let mut caret = (x - off_x) * factor;
+        let baseline_px = (baseline - off_y) * factor;
         let mut prev = None;
-        let clip_px = clip.map(|c| (c.x0 * factor, c.y0 * factor, c.x1 * factor, c.y1 * factor));
+        let clip_px = clip.map(|c| {
+            (
+                (c.x0 - off_x) * factor,
+                (c.y0 - off_y) * factor,
+                (c.x1 - off_x) * factor,
+                (c.y1 - off_y) * factor,
+            )
+        });
 
         for ch in text.chars() {
             let id = font.glyph_id(ch);
@@ -242,80 +250,63 @@ impl TextRenderer {
                     qx,
                     qy,
                 };
-                let cached = {
-                    let cache = self.glyphs.borrow();
-                    cache.get(&key).map(|glyph| {
-                        (
-                            glyph.min_x,
-                            glyph.min_y,
-                            glyph.left,
-                            glyph.top,
-                            glyph.w,
-                            glyph.h,
-                            glyph.coverage.clone(),
-                        )
-                    })
-                };
-                let (min_x, min_y, left, top, w, h, coverage) = match cached {
-                    Some(value) => value,
-                    None => {
-                        let mut entry = CachedGlyph {
-                            min_x: 0.0,
-                            min_y: 0.0,
-                            left: 0,
-                            top: 0,
-                            w: 0,
-                            h: 0,
-                            coverage: Vec::new(),
-                        };
-                        let glyph = id.with_scale_and_position(scale, point(pos_x, pos_y));
-                        if let Some(outlined) = font.outline_glyph(glyph) {
-                            let bounds = outlined.px_bounds();
-                            let w = bounds.width() as usize;
-                            let h = bounds.height() as usize;
-                            if w > 0 && h > 0 && w <= 512 && h <= 512 {
-                                let mut coverage = vec![0.0f32; w * h];
-                                outlined.draw(|gx, gy, value| {
-                                    let idx = gy as usize * w + gx as usize;
-                                    if idx < coverage.len() {
-                                        coverage[idx] = value;
-                                    }
-                                });
-                                entry = CachedGlyph {
-                                    min_x: bounds.min.x,
-                                    min_y: bounds.min.y,
-                                    left: bounds.min.x.floor() as i32,
-                                    top: bounds.min.y.floor() as i32,
-                                    w,
-                                    h,
-                                    coverage,
-                                };
-                            }
+                let base_x = pos_x.floor() as i32;
+                let base_y = pos_y.floor() as i32;
+                if !self.glyphs.borrow().contains_key(&key) {
+                    let mut entry = CachedGlyph {
+                        rel_min_x: 0.0,
+                        rel_min_y: 0.0,
+                        left_rel: 0,
+                        top_rel: 0,
+                        w: 0,
+                        h: 0,
+                        coverage: Vec::new(),
+                    };
+                    let glyph = id.with_scale_and_position(scale, point(pos_x, pos_y));
+                    if let Some(outlined) = font.outline_glyph(glyph) {
+                        let bounds = outlined.px_bounds();
+                        let w = bounds.width() as usize;
+                        let h = bounds.height() as usize;
+                        if w > 0 && h > 0 && w <= 512 && h <= 512 {
+                            let mut coverage = vec![0.0f32; w * h];
+                            outlined.draw(|gx, gy, value| {
+                                let idx = gy as usize * w + gx as usize;
+                                if idx < coverage.len() {
+                                    coverage[idx] = value;
+                                }
+                            });
+                            entry = CachedGlyph {
+                                rel_min_x: bounds.min.x - base_x as f32,
+                                rel_min_y: bounds.min.y - base_y as f32,
+                                left_rel: bounds.min.x.floor() as i32 - base_x,
+                                top_rel: bounds.min.y.floor() as i32 - base_y,
+                                w,
+                                h,
+                                coverage,
+                            };
                         }
-                        let values = (
-                            entry.min_x,
-                            entry.min_y,
-                            entry.left,
-                            entry.top,
-                            entry.w,
-                            entry.h,
-                            entry.coverage.clone(),
-                        );
-                        if entry.w > 0 && entry.h > 0 {
-                            let mut cache = self.glyphs.borrow_mut();
-                            if cache.len() >= 4096 {
-                                cache.clear();
-                            }
-                            cache.insert(key, entry);
-                        }
-                        values
                     }
-                };
-                if w == 0 || h == 0 {
+                    if entry.w > 0 && entry.h > 0 {
+                        let mut cache = self.glyphs.borrow_mut();
+                        if cache.len() >= 4096 {
+                            cache.clear();
+                        }
+                        cache.insert(key.clone(), entry);
+                    }
+                }
+                let glyphs = self.glyphs.borrow();
+                let Some(cached) = glyphs.get(&key) else {
                     caret += scaled.h_advance(id);
                     prev = Some(id);
                     continue;
-                }
+                };
+                let min_x = base_x as f32 + cached.rel_min_x;
+                let min_y = base_y as f32 + cached.rel_min_y;
+                let left = base_x + cached.left_rel;
+                let top = base_y + cached.top_rel;
+                let w = cached.w;
+                let h = cached.h;
+                let coverage = &cached.coverage;
                 // Clip the glyph bitmap to the physical canvas once.
                 let (clip_x0, clip_y0, clip_x1, clip_y1) = match clip_px {
                     Some((x0, y0, x1, y1)) => (x0, y0, x1, y1),

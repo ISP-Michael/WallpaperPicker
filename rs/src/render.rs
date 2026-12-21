@@ -11,15 +11,20 @@ use tiny_skia::{
 
 use crate::text::{Clip, TextRenderer};
 use crate::theme::{CATEGORIES, Color, Theme};
-use crate::ui::{Frame, Hover, Rect, UiState, ViewMode};
+use crate::ui::{Focus, Frame, Hover, Rect, UiState, ViewMode};
 use crate::wallpapers::Item;
 
 thread_local! {
     static RENDER_SCALE: Cell<f32> = const { Cell::new(1.0) };
+    static RENDER_OFFSET: Cell<(f32, f32)> = const { Cell::new((0.0, 0.0)) };
 }
 
 pub fn current_scale() -> f32 {
     RENDER_SCALE.with(|cell| cell.get())
+}
+
+pub fn current_offset() -> (f32, f32) {
+    RENDER_OFFSET.with(|cell| cell.get())
 }
 
 fn normalize_scale(scale: f32) -> f32 {
@@ -30,27 +35,40 @@ fn normalize_scale(scale: f32) -> f32 {
     }
 }
 
-struct ScaleGuard(f32);
+struct ScaleGuard {
+    previous_scale: f32,
+    previous_offset: (f32, f32),
+}
 
 impl ScaleGuard {
     fn new(scale: f32) -> Self {
-        let previous = RENDER_SCALE.with(|cell| cell.replace(normalize_scale(scale)));
-        Self(previous)
+        Self::with_offset(scale, 0.0, 0.0)
+    }
+
+    fn with_offset(scale: f32, ox: f32, oy: f32) -> Self {
+        let previous_scale = RENDER_SCALE.with(|cell| cell.replace(normalize_scale(scale)));
+        let previous_offset = RENDER_OFFSET.with(|cell| cell.replace((ox, oy)));
+        Self {
+            previous_scale,
+            previous_offset,
+        }
     }
 }
 
 impl Drop for ScaleGuard {
     fn drop(&mut self) {
-        RENDER_SCALE.with(|cell| cell.set(self.0));
+        RENDER_SCALE.with(|cell| cell.set(self.previous_scale));
+        RENDER_OFFSET.with(|cell| cell.set(self.previous_offset));
     }
 }
 
 fn paint_transform() -> Transform {
     let scale = current_scale();
-    if (scale - 1.0).abs() < 0.000_1 {
+    let (ox, oy) = current_offset();
+    if (scale - 1.0).abs() < 0.000_1 && ox == 0.0 && oy == 0.0 {
         Transform::identity()
     } else {
-        Transform::from_scale(scale, scale)
+        Transform::from_row(scale, 0.0, 0.0, scale, -ox * scale, -oy * scale)
     }
 }
 
@@ -66,10 +84,70 @@ pub fn physical_size(width: u32, height: u32, scale: f32) -> (u32, u32) {
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DamageRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+#[derive(Debug)]
+pub enum FrameUpdate {
+    Full,
+    Rects(Vec<DamageRect>),
+    Unchanged,
+}
+
+#[derive(Clone, PartialEq)]
+struct ContentKey {
+    width: u32,
+    height: u32,
+    scale: u32,
+    theme: Theme,
+    view: ViewMode,
+    selected: usize,
+    scroll_row: usize,
+    filtered: Vec<usize>,
+    hover: Option<Hover>,
+    current: Option<PathBuf>,
+    wallpaper_dir: String,
+    scan_error: Option<String>,
+    media_sig: u64,
+    favorites_sig: u64,
+}
+
+#[derive(Clone, PartialEq)]
+struct BarKey {
+    width: u32,
+    height: u32,
+    scale: u32,
+    theme: Theme,
+    view: ViewMode,
+    color_filter: usize,
+    query: String,
+    caret: usize,
+    selection: Option<(usize, usize)>,
+    focus: Focus,
+    hover: Hover,
+    hover_t: u32,
+    select_t: u32,
+    theme_busy: bool,
+}
+
 pub struct Renderer {
     pub text: TextRenderer,
     cards: HashMap<CardKey, Pixmap>,
     tiles: HashMap<TileKey, Pixmap>,
+    content_cache: Option<Pixmap>,
+    content_key: Option<ContentKey>,
+    bar_cache: Option<Pixmap>,
+    bar_key: Option<BarKey>,
+    last_tooltip: Option<Rect>,
+    last_toast: Option<Rect>,
+    last_hint: Option<Rect>,
+    last_modal: bool,
+    damage_enabled: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -100,20 +178,48 @@ pub struct Scene<'a> {
     pub background: Option<&'a Pixmap>,
     pub background_fade: Option<(&'a Pixmap, f32)>,
     pub card_x: Option<&'a HashMap<u64, f32>>,
+    pub animating: bool,
 }
 
 impl Renderer {
     pub fn new() -> Self {
+        let damage_disabled = std::env::var("WP_DAMAGE")
+            .map(|v| v == "0")
+            .unwrap_or(false)
+            || std::env::var("WALLPAPER_PICKER_DAMAGE")
+                .map(|v| v == "0")
+                .unwrap_or(false);
         Self {
             text: TextRenderer::load(),
             cards: HashMap::new(),
             tiles: HashMap::new(),
+            content_cache: None,
+            content_key: None,
+            bar_cache: None,
+            bar_key: None,
+            last_tooltip: None,
+            last_toast: None,
+            last_hint: None,
+            last_modal: false,
+            damage_enabled: !damage_disabled,
         }
     }
 
     pub fn clear_cache(&mut self) {
         self.cards.clear();
         self.tiles.clear();
+        self.content_cache = None;
+        self.content_key = None;
+        self.bar_cache = None;
+        self.bar_key = None;
+        self.last_tooltip = None;
+        self.last_toast = None;
+        self.last_hint = None;
+        self.last_modal = false;
+    }
+
+    pub fn damage_enabled(&self) -> bool {
+        self.damage_enabled
     }
 
     fn ensure_tile(
@@ -349,7 +455,28 @@ impl Renderer {
         let _guard = ScaleGuard::new(scale);
         let trace = std::env::var_os("WP_TRACE").is_some();
         let started = std::time::Instant::now();
+        self.draw_background_into(pixmap, ui, scene);
+        let after_bg = started.elapsed();
+        let frame = ui.frame(width, height);
+        self.draw_bar(pixmap, &frame, ui);
+        let after_bar = started.elapsed();
+        self.draw_content_only(pixmap, &frame, ui, scene);
+        self.draw_overlays_into(pixmap, width, height, &frame, ui);
+        if trace {
+            eprintln!(
+                "render: bg {:.1} bar {:.1} total {:.1} ms ({}x{} @{}x)",
+                after_bg.as_secs_f64() * 1000.0,
+                (after_bar - after_bg).as_secs_f64() * 1000.0,
+                started.elapsed().as_secs_f64() * 1000.0,
+                physical_w,
+                physical_h,
+                scale
+            );
+        }
+        true
+    }
 
+    fn draw_background_into(&self, pixmap: &mut Pixmap, ui: &UiState, scene: &Scene) {
         let background = scene.background;
         let background_fade = scene.background_fade;
         if let Some((old, progress)) = background_fade {
@@ -363,43 +490,439 @@ impl Renderer {
                 None => pixmap.fill(ui.theme.surface.to_skia()),
             }
         }
+    }
 
-        let after_bg = started.elapsed();
-        let frame = ui.frame(width, height);
-        self.draw_bar(pixmap, &frame, ui);
-        let after_bar = started.elapsed();
-
+    fn draw_content_only(
+        &mut self,
+        pixmap: &mut Pixmap,
+        frame: &Frame,
+        ui: &UiState,
+        scene: &Scene,
+    ) {
         if ui.filtered.is_empty() {
-            self.draw_empty(pixmap, &frame, ui);
+            self.draw_empty(pixmap, frame, ui);
         } else {
             match ui.view {
-                ViewMode::Carousel => self.draw_carousel(pixmap, &frame, ui, scene),
-                ViewMode::Grid => self.draw_grid(pixmap, &frame, ui, scene.thumbs),
+                ViewMode::Carousel => self.draw_carousel(pixmap, frame, ui, scene),
+                ViewMode::Grid => self.draw_grid(pixmap, frame, ui, scene.thumbs),
             }
         }
+    }
 
+    fn draw_overlays_into(
+        &self,
+        pixmap: &mut Pixmap,
+        width: u32,
+        height: u32,
+        frame: &Frame,
+        ui: &UiState,
+    ) {
         if !ui.filtered.is_empty() {
             self.draw_hint(pixmap, width as f32, height as f32, ui);
         }
-        self.draw_tooltip(pixmap, &frame, ui);
+        self.draw_tooltip(pixmap, frame, ui);
         if ui.show_help {
-            self.draw_help(pixmap, &frame, height as f32, ui);
+            self.draw_help(pixmap, frame, height as f32, ui);
+        }
+        if ui.tag_edit.is_some() {
+            self.draw_tag_editor(pixmap, frame, height as f32, ui);
         }
         if let Some(message) = &ui.message {
             self.draw_toast(pixmap, width, height, message, &ui.theme);
         }
-        if trace {
-            eprintln!(
-                "render: bg {:.1} bar {:.1} total {:.1} ms ({}x{} @{}x)",
-                after_bg.as_secs_f64() * 1000.0,
-                (after_bar - after_bg).as_secs_f64() * 1000.0,
-                started.elapsed().as_secs_f64() * 1000.0,
-                physical_w,
-                physical_h,
-                scale
-            );
+    }
+
+    fn content_key(
+        &self,
+        width: u32,
+        height: u32,
+        scale: f32,
+        ui: &UiState,
+        scene: &Scene,
+    ) -> ContentKey {
+        let mut sig = 0xcbf2_9ce4_8422_2325u64;
+        fn mix(sig: &mut u64, value: u64) {
+            *sig ^= value;
+            *sig = sig.wrapping_mul(0x0000_0100_0000_01b3);
         }
+        mix(&mut sig, ui.all.len() as u64);
+        for item in &ui.all {
+            mix(&mut sig, item.cache_key);
+            for byte in item.name.as_bytes() {
+                mix(&mut sig, u64::from(*byte));
+            }
+            for byte in item.path.as_os_str().as_encoded_bytes() {
+                mix(&mut sig, u64::from(*byte));
+            }
+            let ptr = scene
+                .thumbs
+                .get(&item.path)
+                .map(|pixmap| pixmap as *const Pixmap as usize as u64)
+                .unwrap_or(0);
+            mix(&mut sig, ptr);
+        }
+        let current_ptr = scene
+            .current_image
+            .map(|pixmap| pixmap as *const Pixmap as usize as u64)
+            .unwrap_or(0);
+        let bg_ptr = scene
+            .background
+            .map(|pixmap| pixmap as *const Pixmap as usize as u64)
+            .unwrap_or(0);
+        mix(&mut sig, current_ptr);
+        mix(&mut sig, bg_ptr);
+        mix(&mut sig, scene.thumbs.len() as u64);
+        let mut fav_names: Vec<&String> = ui.favorites.iter().collect();
+        fav_names.sort();
+        let mut fav_sig = 0xcbf2_9ce4_8422_2325u64;
+        for name in fav_names {
+            for byte in name.as_bytes() {
+                mix(&mut fav_sig, u64::from(*byte));
+            }
+        }
+        let hover = match ui.hover {
+            Hover::Card(_) | Hover::Tile(_) | Hover::Retry => Some(ui.hover),
+            _ => None,
+        };
+        ContentKey {
+            width,
+            height,
+            scale: (scale * 1000.0).round() as u32,
+            theme: ui.theme.clone(),
+            view: ui.view,
+            selected: ui.selected,
+            scroll_row: ui.scroll_row,
+            filtered: ui.filtered.clone(),
+            hover,
+            current: ui.current.clone(),
+            wallpaper_dir: ui.wallpaper_dir.clone(),
+            scan_error: ui.scan_error.clone(),
+            media_sig: sig,
+            favorites_sig: fav_sig,
+        }
+    }
+
+    fn bar_key(&self, width: u32, height: u32, scale: f32, ui: &UiState) -> BarKey {
+        BarKey {
+            width,
+            height,
+            scale: (scale * 1000.0).round() as u32,
+            theme: ui.theme.clone(),
+            view: ui.view,
+            color_filter: ui.color_filter,
+            query: ui.query.clone(),
+            caret: ui.caret,
+            selection: ui.selection,
+            focus: ui.focus,
+            hover: ui.hover,
+            hover_t: ui.hover_t.to_bits(),
+            select_t: ui.select_t.to_bits(),
+            theme_busy: ui.theme_busy,
+        }
+    }
+
+    fn prepare_bar_cache(
+        &mut self,
+        width: u32,
+        height: u32,
+        scale: f32,
+        frame: &Frame,
+        ui: &UiState,
+    ) -> bool {
+        let key = self.bar_key(width, height, scale, ui);
+        if self.bar_key.as_ref() == Some(&key) && self.bar_cache.is_some() {
+            return false;
+        }
+        let bar = frame.bar.rect;
+        let pw = (bar.w * scale).round().max(1.0) as u32;
+        let ph = (bar.h * scale).round().max(1.0) as u32;
+        if pw > 4096 || ph > 4096 {
+            return false;
+        }
+        let mut cache = match self.bar_cache.take() {
+            Some(mut pixmap) if pixmap.width() == pw && pixmap.height() == ph => {
+                pixmap.fill(SkColor::from_rgba8(0, 0, 0, 0));
+                pixmap
+            }
+            _ => match Pixmap::new(pw, ph) {
+                Some(pixmap) => pixmap,
+                None => return false,
+            },
+        };
+        {
+            let _guard = ScaleGuard::with_offset(scale, bar.x, bar.y);
+            self.draw_bar(&mut cache, frame, ui);
+        }
+        self.bar_cache = Some(cache);
+        self.bar_key = Some(key);
         true
+    }
+
+    fn hint_label(&self, ui: &UiState) -> String {
+        if ui.loading {
+            "Loading previews…".to_string()
+        } else {
+            format!(
+                "{} / {} · ★ {} · ←/→ select · Enter apply · / search · G grid · R random · ? help · Esc close",
+                ui.selected + 1,
+                ui.filtered.len(),
+                ui.favorites.len()
+            )
+        }
+    }
+
+    fn hint_info(&self, width: f32, height: f32, ui: &UiState) -> Option<(String, Rect)> {
+        if width < 720.0 {
+            return None;
+        }
+        let label = self.hint_label(ui);
+        let text_width = self.text.width(&label, 12.0, false);
+        let spinner_w = if ui.loading { 22.0 } else { 0.0 };
+        let rect = Rect {
+            x: (width - (text_width + spinner_w + 28.0)) / 2.0,
+            y: height - 40.0,
+            w: text_width + spinner_w + 28.0,
+            h: 24.0,
+        };
+        Some((label, rect))
+    }
+
+    fn tooltip_info(&self, frame: &Frame, ui: &UiState) -> Option<(&'static str, Rect)> {
+        let label = match ui.hover {
+            Hover::GridButton => "Toggle grid (G)",
+            Hover::Refresh => "Rescan wallpapers",
+            Hover::Random => "Random wallpaper preview (R)",
+            Hover::Theme => "Switch light/dark theme",
+            Hover::Search => "Search (/)",
+            Hover::SearchClear => "Clear search",
+            Hover::Close => "Close (Esc)",
+            Hover::Label => "Reset colour filter",
+            Hover::Dot(_) => "Filter by colour",
+            _ => return None,
+        };
+        let text_width = self.text.width(label, 11.0, false);
+        let rect = Rect {
+            x: (frame.width - (text_width + 20.0)) / 2.0,
+            y: frame.bar.rect.bottom() + 6.0,
+            w: text_width + 20.0,
+            h: 22.0,
+        };
+        Some((label, rect))
+    }
+
+    fn toast_info(&self, width: u32, height: u32, message: &str) -> (String, Rect) {
+        let max_text = (width as f32 - 160.0).max(20.0);
+        let text = self.text.elide(message, max_text, 12.0, false);
+        let text_width = self.text.width(&text, 12.0, false);
+        let box_w = (text_width + 40.0).min((width as f32 - 80.0).max(40.0));
+        let rect = Rect {
+            x: (width as f32 - box_w) / 2.0,
+            y: (height as f32 - 80.0).max(8.0),
+            w: box_w,
+            h: 40.0,
+        };
+        (text, rect)
+    }
+
+    pub fn render_layered(
+        &mut self,
+        target: &mut Pixmap,
+        width: u32,
+        height: u32,
+        scale: f32,
+        ui: &UiState,
+        scene: &Scene,
+    ) -> Option<FrameUpdate> {
+        let scale = normalize_scale(scale);
+        let (physical_w, physical_h) = physical_size(width, height, scale);
+        if target.width() != physical_w || target.height() != physical_h {
+            return None;
+        }
+        let modal_active = ui.show_help || ui.tag_edit.is_some();
+        if !self.damage_enabled || modal_active || self.last_modal {
+            if !self.draw_scaled(target, width, height, scale, ui, scene) {
+                return None;
+            }
+            self.content_key = None;
+            self.last_modal = modal_active;
+            let frame = ui.frame(width, height);
+            self.last_hint = self
+                .hint_info(width as f32, height as f32, ui)
+                .map(|(_, r)| r);
+            self.last_tooltip = self
+                .tooltip_info(&frame, ui)
+                .filter(|_| ui.hover_t > 0.02)
+                .map(|(_, r)| r);
+            self.last_toast = ui
+                .message
+                .as_deref()
+                .map(|message| self.toast_info(width, height, message).1);
+            return Some(FrameUpdate::Full);
+        }
+
+        let cacheable = scene.background_fade.is_none() && !scene.animating;
+        if !cacheable {
+            if !self.draw_scaled(target, width, height, scale, ui, scene) {
+                return None;
+            }
+            self.content_key = None;
+            let frame = ui.frame(width, height);
+            self.last_hint = self
+                .hint_info(width as f32, height as f32, ui)
+                .map(|(_, r)| r);
+            self.last_tooltip = self
+                .tooltip_info(&frame, ui)
+                .filter(|_| ui.hover_t > 0.02)
+                .map(|(_, r)| r);
+            self.last_toast = ui
+                .message
+                .as_deref()
+                .map(|message| self.toast_info(width, height, message).1);
+            return Some(FrameUpdate::Full);
+        }
+
+        let frame = ui.frame(width, height);
+        let key = self.content_key(width, height, scale, ui, scene);
+        let has_cache = self
+            .content_cache
+            .as_ref()
+            .is_some_and(|cache| cache.width() == physical_w && cache.height() == physical_h);
+        let content_hit = has_cache && self.content_key.as_ref() == Some(&key);
+
+        let hint_new = self
+            .hint_info(width as f32, height as f32, ui)
+            .map(|(_, r)| r);
+        let tooltip_new = self
+            .tooltip_info(&frame, ui)
+            .filter(|_| ui.hover_t > 0.02)
+            .map(|(_, r)| r);
+        let toast_new = ui
+            .message
+            .as_deref()
+            .map(|message| self.toast_info(width, height, message).1);
+
+        let mut full = false;
+        let mut damage: Vec<DamageRect> = Vec::new();
+        if !content_hit {
+            let mut cache = match self.content_cache.take() {
+                Some(pixmap) if pixmap.width() == physical_w && pixmap.height() == physical_h => {
+                    pixmap
+                }
+                _ => Pixmap::new(physical_w, physical_h)?,
+            };
+            {
+                let _guard = ScaleGuard::new(scale);
+                self.draw_background_into(&mut cache, ui, scene);
+                self.draw_content_only(&mut cache, &frame, ui, scene);
+            }
+            copy_opaque(target, &cache);
+            self.content_cache = Some(cache);
+            self.content_key = Some(key);
+            full = true;
+            damage.push(DamageRect {
+                x: 0,
+                y: 0,
+                w: physical_w,
+                h: physical_h,
+            });
+        }
+
+        let bar_changed = self.prepare_bar_cache(width, height, scale, &frame, ui);
+        if bar_changed && !full {
+            if let Some(rect) = phys_rect(frame.bar.rect, scale, physical_w, physical_h, 2) {
+                damage.push(rect);
+            }
+        }
+
+        if !full {
+            for previous in [self.last_hint, self.last_tooltip, self.last_toast]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(rect) = phys_rect(previous, scale, physical_w, physical_h, 2) {
+                    damage.push(rect);
+                }
+            }
+            for current in [hint_new, tooltip_new, toast_new].into_iter().flatten() {
+                if let Some(rect) = phys_rect(current, scale, physical_w, physical_h, 2) {
+                    damage.push(rect);
+                }
+            }
+            normalize_damage(&mut damage);
+            if damage.is_empty() {
+                self.last_hint = hint_new;
+                self.last_tooltip = tooltip_new;
+                self.last_toast = toast_new;
+                return Some(FrameUpdate::Unchanged);
+            }
+        }
+
+        if !full {
+            if let Some(cache) = self.content_cache.as_ref() {
+                for rect in &damage {
+                    copy_region(target, cache, *rect);
+                }
+            }
+        }
+
+        if self.bar_cache.is_some() {
+            let bar = frame.bar.rect;
+            let bar_phys = DamageRect {
+                x: (bar.x * scale).floor().max(0.0) as u32,
+                y: (bar.y * scale).floor().max(0.0) as u32,
+                w: (bar.w * scale).ceil().max(1.0) as u32,
+                h: (bar.h * scale).ceil().max(1.0) as u32,
+            };
+            if full {
+                if let Some(cache) = self.bar_cache.as_ref() {
+                    blit_raw_pixels(
+                        target,
+                        cache,
+                        bar_phys.x as i32,
+                        bar_phys.y as i32,
+                        Some(DamageRect {
+                            x: 0,
+                            y: 0,
+                            w: physical_w,
+                            h: physical_h,
+                        }),
+                    );
+                }
+            } else if let Some(cache) = self.bar_cache.as_ref() {
+                for rect in &damage {
+                    if let Some(inter) = intersect_rect(*rect, bar_phys) {
+                        blit_raw_pixels(
+                            target,
+                            cache,
+                            bar_phys.x as i32,
+                            bar_phys.y as i32,
+                            Some(inter),
+                        );
+                    }
+                }
+            }
+        }
+
+        {
+            let _guard = ScaleGuard::new(scale);
+            if !ui.filtered.is_empty() {
+                self.draw_hint(target, width as f32, height as f32, ui);
+            }
+            self.draw_tooltip(target, &frame, ui);
+            if let Some(message) = &ui.message {
+                self.draw_toast(target, width, height, message, &ui.theme);
+            }
+        }
+        self.last_hint = hint_new;
+        self.last_tooltip = tooltip_new;
+        self.last_toast = toast_new;
+        self.last_modal = false;
+
+        if full {
+            Some(FrameUpdate::Full)
+        } else {
+            Some(FrameUpdate::Rects(damage))
+        }
     }
 
     pub fn build_background(
@@ -898,12 +1421,38 @@ impl Renderer {
             fill_path_color(pixmap, &path, SkColor::from_rgba8(0, 0, 0, alpha));
         }
 
+        if ui.favorites.contains(&item.name) {
+            self.draw_favorite_badge(pixmap, rect, &ui.theme);
+        }
+
         if current {
             if ui.current.as_deref() == Some(item.path.as_path()) {
                 self.draw_now_pill(pixmap, rect.right() - 12.0, rect.y + 12.0, &ui.theme);
             }
             self.draw_card_name(pixmap, item, rect, &ui.theme);
         }
+    }
+
+    fn draw_favorite_badge(&self, pixmap: &mut Pixmap, rect: Rect, theme: &Theme) {
+        let size = 22.0;
+        let pill = Rect {
+            x: rect.x + 10.0,
+            y: rect.y + 10.0,
+            w: size,
+            h: size,
+        };
+        fill_round(pixmap, pill, 11.0, theme.surface.with_alpha(0.86));
+        let width = self.text.width("★", 12.0, false);
+        self.text.draw(
+            pixmap,
+            "★",
+            pill.x + (pill.w - width) / 2.0,
+            pill.y + 15.5,
+            12.0,
+            theme.primary,
+            None,
+            false,
+        );
     }
 
     fn draw_now_pill(&self, pixmap: &mut Pixmap, right: f32, y: f32, theme: &Theme) {
@@ -1013,6 +1562,9 @@ impl Renderer {
                     Some(grid.rect),
                 );
             }
+            if ui.favorites.contains(&item.name) {
+                self.draw_favorite_badge(pixmap, tile, theme);
+            }
         }
         self.tiles.retain(|key, _| keep_tiles.contains(key));
     }
@@ -1087,26 +1639,10 @@ impl Renderer {
     }
 
     fn draw_hint(&self, pixmap: &mut Pixmap, width: f32, height: f32, ui: &UiState) {
-        if width < 720.0 {
+        let Some((label, rect)) = self.hint_info(width, height, ui) else {
             return;
-        }
-        let label = if ui.loading {
-            "Loading previews…".to_string()
-        } else {
-            format!(
-                "{} / {} · ←/→ select · Enter apply · / search · G grid · R random · ? help · Esc close",
-                ui.selected + 1,
-                ui.filtered.len()
-            )
         };
-        let text_width = self.text.width(&label, 12.0, false);
         let spinner_w = if ui.loading { 22.0 } else { 0.0 };
-        let rect = Rect {
-            x: (width - (text_width + spinner_w + 28.0)) / 2.0,
-            y: height - 40.0,
-            w: text_width + spinner_w + 28.0,
-            h: 24.0,
-        };
         fill_round(pixmap, rect, 12.0, ui.theme.surface.with_alpha(0.82));
         if ui.loading {
             let millis = std::time::SystemTime::now()
@@ -1145,24 +1681,8 @@ impl Renderer {
     }
 
     fn draw_tooltip(&self, pixmap: &mut Pixmap, frame: &Frame, ui: &UiState) {
-        let label = match ui.hover {
-            Hover::GridButton => "Toggle grid (G)",
-            Hover::Refresh => "Rescan wallpapers",
-            Hover::Random => "Random wallpaper preview (R)",
-            Hover::Theme => "Switch light/dark theme",
-            Hover::Search => "Search (/)",
-            Hover::SearchClear => "Clear search",
-            Hover::Close => "Close (Esc)",
-            Hover::Label => "Reset colour filter",
-            Hover::Dot(_) => "Filter by colour",
-            _ => return,
-        };
-        let text_width = self.text.width(label, 11.0, false);
-        let rect = Rect {
-            x: (frame.width - (text_width + 20.0)) / 2.0,
-            y: frame.bar.rect.bottom() + 6.0,
-            w: text_width + 20.0,
-            h: 22.0,
+        let Some((label, rect)) = self.tooltip_info(frame, ui) else {
+            return;
         };
         let t = ui.hover_t.clamp(0.0, 1.0);
         if t <= 0.02 {
@@ -1184,13 +1704,16 @@ impl Renderer {
     fn draw_help(&self, pixmap: &mut Pixmap, frame: &Frame, height: f32, ui: &UiState) {
         let width = 560.0f32.min(frame.width - 32.0).max(280.0);
         let rows = [
-            "←/→ · h/j/k/l — move",
-            "Enter — apply wallpaper",
-            "/ — search (Ctrl+A/C/X/V, Ctrl+Backspace, click)",
+            "←/→ · h/j/k/l — move · Enter — apply",
+            "/ — search: text, #tag, #fav (Ctrl+A/C/X/V, drag)",
             "G — grid / carousel · R — random preview",
             "PgUp/PgDn · Home/End — navigate",
             "Shift+←/→ — colour filter (carousel)",
-            "r · g · / · ? — work on any layout",
+            "f — add/remove favorite (★)",
+            "s — sort: A-Z / Z-A / recent / favorites first",
+            "t — edit tags of selected wallpaper",
+            "tags: ~/.local/state/wallpaper-picker/library.json",
+            "r · g · / · ? · f · s · t — any keyboard layout",
             "Esc — close overlay / clear search / close",
         ];
         let panel_h = 64.0 + rows.len() as f32 * 27.0;
@@ -1243,6 +1766,130 @@ impl Renderer {
         }
     }
 
+    fn draw_tag_editor(&self, pixmap: &mut Pixmap, frame: &Frame, height: f32, ui: &UiState) {
+        let Some(edit) = &ui.tag_edit else {
+            return;
+        };
+        let width = 560.0f32.min(frame.width - 32.0).max(300.0);
+        let panel_h = 168.0;
+        let rect = Rect {
+            x: (frame.width - width) / 2.0,
+            y: (height - panel_h) / 2.0,
+            w: width,
+            h: panel_h,
+        };
+        fill_round(pixmap, rect, 16.0, ui.theme.surface.with_alpha(0.98));
+        if let Some(sk) = SkRect::from_xywh(rect.x + 0.5, rect.y + 0.5, rect.w - 1.0, rect.h - 1.0)
+        {
+            stroke_path(
+                pixmap,
+                &PathBuilder::from_rect(sk),
+                ui.theme.outline.with_alpha(0.5),
+                1.0,
+            );
+        }
+        let title = self
+            .text
+            .elide(&format!("Tags — {}", edit.name), rect.w - 48.0, 15.0, true);
+        self.text.draw(
+            pixmap,
+            &title,
+            rect.x + 24.0,
+            rect.y + 34.0,
+            15.0,
+            ui.theme.on_surface,
+            None,
+            true,
+        );
+        let box_rect = Rect {
+            x: rect.x + 24.0,
+            y: rect.y + 52.0,
+            w: rect.w - 48.0,
+            h: 38.0,
+        };
+        fill_round(pixmap, box_rect, 10.0, ui.theme.on_surface.with_alpha(0.08));
+        if let Some(sk) = SkRect::from_xywh(
+            box_rect.x + 0.5,
+            box_rect.y + 0.5,
+            box_rect.w - 1.0,
+            box_rect.h - 1.0,
+        ) {
+            stroke_path(
+                pixmap,
+                &PathBuilder::from_rect(sk),
+                ui.theme.primary.with_alpha(0.5),
+                1.0,
+            );
+        }
+        let text_x = box_rect.x + 12.0;
+        let baseline = box_rect.y + 24.0;
+        let clip = Clip {
+            x0: text_x,
+            y0: box_rect.y,
+            x1: box_rect.right() - 12.0,
+            y1: box_rect.bottom(),
+        };
+        let available = (clip.x1 - clip.x0).max(1.0);
+        let prefix: String = edit.input.chars().take(edit.caret).collect();
+        let prefix_w = self.text.width(&prefix, 14.0, false);
+        let total_w = self.text.width(&edit.input, 14.0, false);
+        let scroll = if total_w <= available {
+            0.0
+        } else {
+            (prefix_w - (available - 10.0)).clamp(0.0, (total_w - available).max(0.0))
+        };
+        if edit.input.is_empty() {
+            self.text.draw(
+                pixmap,
+                "tag1, tag2",
+                text_x,
+                baseline,
+                14.0,
+                ui.theme.on_surface_variant.with_alpha(0.7),
+                Some(clip),
+                false,
+            );
+        } else {
+            self.text.draw(
+                pixmap,
+                &edit.input,
+                text_x - scroll,
+                baseline,
+                14.0,
+                ui.theme.on_surface,
+                Some(clip),
+                false,
+            );
+        }
+        let caret_x = (text_x + prefix_w - scroll).clamp(clip.x0, clip.x1 - 1.0);
+        let mut caret = PathBuilder::new();
+        caret.move_to(caret_x, box_rect.y + 8.0);
+        caret.line_to(caret_x, box_rect.bottom() - 8.0);
+        if let Some(caret) = caret.finish() {
+            stroke_path(pixmap, &caret, ui.theme.primary, 1.5);
+        }
+        self.text.draw(
+            pixmap,
+            "Enter — save · Esc — cancel · comma or space separated",
+            rect.x + 24.0,
+            rect.y + 126.0,
+            12.0,
+            ui.theme.on_surface_variant,
+            None,
+            false,
+        );
+        self.text.draw(
+            pixmap,
+            "Filter by tag in search: #tag  ·  favorites: #fav",
+            rect.x + 24.0,
+            rect.y + 148.0,
+            11.0,
+            ui.theme.on_surface_variant.with_alpha(0.85),
+            None,
+            false,
+        );
+    }
+
     fn draw_toast(
         &self,
         pixmap: &mut Pixmap,
@@ -1251,16 +1898,8 @@ impl Renderer {
         message: &str,
         theme: &Theme,
     ) {
-        let max_text = (width as f32 - 160.0).max(20.0);
-        let text = self.text.elide(message, max_text, 12.0, false);
+        let (text, rect) = self.toast_info(width, height, message);
         let text_width = self.text.width(&text, 12.0, false);
-        let box_w = (text_width + 40.0).min((width as f32 - 80.0).max(40.0));
-        let rect = Rect {
-            x: (width as f32 - box_w) / 2.0,
-            y: (height as f32 - 80.0).max(8.0),
-            w: box_w,
-            h: 40.0,
-        };
         fill_round(pixmap, rect, 12.0, theme.surface.with_alpha(0.96));
         if let Some(sk) = SkRect::from_xywh(rect.x, rect.y, rect.w, rect.h) {
             let stroke = PathBuilder::from_rect(sk);
@@ -1336,6 +1975,12 @@ fn blit_card_clipped(target: &mut Pixmap, source: &Pixmap, x: i32, y: i32, clip:
     let scale = current_scale();
     let x = (x as f32 * scale).round() as i32;
     let y = (y as f32 * scale).round() as i32;
+    let clip_phys =
+        clip.and_then(|clip| phys_rect(clip, scale, target.width(), target.height(), 0));
+    blit_raw_pixels(target, source, x, y, clip_phys);
+}
+
+fn blit_raw_pixels(target: &mut Pixmap, source: &Pixmap, x: i32, y: i32, clip: Option<DamageRect>) {
     let source_w = source.width() as i32;
     let source_h = source.height() as i32;
     let target_w = target.width() as i32;
@@ -1346,10 +1991,10 @@ fn blit_card_clipped(target: &mut Pixmap, source: &Pixmap, x: i32, y: i32, clip:
     let mut x1 = (x + source_w).min(target_w);
     let mut y1 = (y + source_h).min(target_h);
     if let Some(clip) = clip {
-        x0 = x0.max((clip.x * scale).floor() as i32);
-        y0 = y0.max((clip.y * scale).floor() as i32);
-        x1 = x1.min((clip.right() * scale).ceil() as i32);
-        y1 = y1.min((clip.bottom() * scale).ceil() as i32);
+        x0 = x0.max(clip.x as i32);
+        y0 = y0.max(clip.y as i32);
+        x1 = x1.min((clip.x + clip.w) as i32);
+        y1 = y1.min((clip.y + clip.h) as i32);
     }
     if x1 <= x0 || y1 <= y0 {
         return;
@@ -1358,7 +2003,6 @@ fn blit_card_clipped(target: &mut Pixmap, source: &Pixmap, x: i32, y: i32, clip:
     let src = source.data();
     let dst = target.data_mut();
     let row_len = (x1 - x0) as usize * 4;
-
     let pixels = row_len / 4;
     for row in y0..y1 {
         let src_start = (((row - y) * source_w + (x0 - x)) * 4) as usize;
@@ -1475,6 +2119,110 @@ unsafe fn swizzle_argb_avx2(dst: *mut u8, src: *const u8, len: usize) {
             std::slice::from_raw_parts(src.add(offset), len - offset),
             len - offset,
         );
+    }
+}
+
+fn phys_rect(rect: Rect, scale: f32, w: u32, h: u32, pad: i32) -> Option<DamageRect> {
+    let x0 = ((rect.x * scale).floor() as i32 - pad).clamp(0, w as i32);
+    let y0 = ((rect.y * scale).floor() as i32 - pad).clamp(0, h as i32);
+    let x1 = ((rect.right() * scale).ceil() as i32 + pad).clamp(0, w as i32);
+    let y1 = ((rect.bottom() * scale).ceil() as i32 + pad).clamp(0, h as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some(DamageRect {
+        x: x0 as u32,
+        y: y0 as u32,
+        w: (x1 - x0) as u32,
+        h: (y1 - y0) as u32,
+    })
+}
+
+fn intersect_rect(a: DamageRect, b: DamageRect) -> Option<DamageRect> {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.w).min(b.x + b.w);
+    let y1 = (a.y + a.h).min(b.y + b.h);
+    if x1 <= x0 || y1 <= y0 {
+        None
+    } else {
+        Some(DamageRect {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        })
+    }
+}
+
+fn normalize_damage(rects: &mut Vec<DamageRect>) {
+    rects.retain(|rect| rect.w > 0 && rect.h > 0);
+    let mut merged = true;
+    while merged {
+        merged = false;
+        'outer: for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                if intersect_rect(rects[i], rects[j]).is_some() {
+                    let a = rects[i];
+                    let b = rects[j];
+                    let x0 = a.x.min(b.x);
+                    let y0 = a.y.min(b.y);
+                    let x1 = (a.x + a.w).max(b.x + b.w);
+                    let y1 = (a.y + a.h).max(b.y + b.h);
+                    rects[i] = DamageRect {
+                        x: x0,
+                        y: y0,
+                        w: x1 - x0,
+                        h: y1 - y0,
+                    };
+                    rects.remove(j);
+                    merged = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
+}
+
+fn copy_region(target: &mut Pixmap, source: &Pixmap, rect: DamageRect) {
+    let width = target.width();
+    let height = target.height();
+    let x0 = rect.x.min(width);
+    let x1 = (rect.x + rect.w).min(width);
+    if x1 <= x0 {
+        return;
+    }
+    let row_bytes = (x1 - x0) as usize * 4;
+    let dst = target.data_mut();
+    let src = source.data();
+    for y in rect.y..(rect.y + rect.h).min(height) {
+        let offset = ((y * width + x0) * 4) as usize;
+        dst[offset..offset + row_bytes].copy_from_slice(&src[offset..offset + row_bytes]);
+    }
+}
+
+pub fn copy_damage_to_shm(
+    canvas: &mut [u8],
+    frame: &[u8],
+    stride_pixels: u32,
+    rects: &[DamageRect],
+    swizzle: bool,
+) {
+    for rect in rects {
+        let row_bytes = rect.w as usize * 4;
+        for row in 0..rect.h {
+            let offset = ((rect.y + row) * stride_pixels + rect.x) as usize * 4;
+            if offset + row_bytes > frame.len() || offset + row_bytes > canvas.len() {
+                continue;
+            }
+            let src = &frame[offset..offset + row_bytes];
+            let dst = &mut canvas[offset..offset + row_bytes];
+            if swizzle {
+                swizzle_argb(dst, src);
+            } else {
+                dst.copy_from_slice(src);
+            }
+        }
     }
 }
 
@@ -1955,6 +2703,7 @@ mod tests {
                 sort_key: format!("{i:02}-sample.png"),
                 thumb: PathBuf::from(format!("/tmp/thumbs/{i:02}.jpg")),
                 cache_key: 100 + i as u64,
+                modified: 100 + i as u64,
                 category: (i % 9) + 1,
                 classified: true,
             })
@@ -1975,6 +2724,7 @@ mod tests {
             background: None,
             background_fade: None,
             card_x: None,
+            animating: false,
         }
     }
 
@@ -2055,6 +2805,112 @@ mod tests {
                 "test process RSS {rss_mb:.1} MB exceeds budget {budget:.0} MB"
             );
         }
+    }
+
+    #[test]
+    fn layered_frames_match_full_render() {
+        let mut full_renderer = Renderer::new();
+        let mut layered = Renderer::new();
+        let mut ui = golden_ui(ViewMode::Grid);
+        let thumbs = HashMap::new();
+        let scene = golden_scene(&thumbs);
+        let mut target = Pixmap::new(640, 360).unwrap();
+
+        fn compare(
+            full: &mut Renderer,
+            layered: &mut Renderer,
+            target: &mut Pixmap,
+            ui: &UiState,
+            scene: &Scene,
+        ) -> FrameUpdate {
+            let expected = full.render_scaled(640, 360, 1.0, ui, scene).unwrap();
+            let update = layered
+                .render_layered(target, 640, 360, 1.0, ui, scene)
+                .unwrap();
+            let mut max_diff = 0i32;
+            for (a, b) in expected.data().iter().zip(target.data().iter()) {
+                max_diff = max_diff.max((i32::from(*a) - i32::from(*b)).abs());
+            }
+            assert!(
+                max_diff <= 2,
+                "layered frame differs from full render (max diff {max_diff})"
+            );
+            update
+        }
+
+        let update = compare(&mut full_renderer, &mut layered, &mut target, &ui, &scene);
+        assert!(matches!(update, FrameUpdate::Full));
+
+        ui.hover = Hover::GridButton;
+        ui.hover_t = 1.0;
+        let update = compare(&mut full_renderer, &mut layered, &mut target, &ui, &scene);
+        match update {
+            FrameUpdate::Rects(rects) => {
+                let area: u64 = rects.iter().map(|r| u64::from(r.w) * u64::from(r.h)).sum();
+                assert!(area < 640 * 360 / 2, "expected small damage, got {rects:?}");
+            }
+            other => panic!("expected partial damage for hover, got {other:?}"),
+        }
+
+        ui.hover = Hover::Tile(1);
+        let _ = compare(&mut full_renderer, &mut layered, &mut target, &ui, &scene);
+
+        ui.query = "0".to_string();
+        ui.caret = 1;
+        let _ = compare(&mut full_renderer, &mut layered, &mut target, &ui, &scene);
+
+        ui.message = Some("Tags saved".to_string());
+        let _ = compare(&mut full_renderer, &mut layered, &mut target, &ui, &scene);
+        ui.message = None;
+        let _ = compare(&mut full_renderer, &mut layered, &mut target, &ui, &scene);
+
+        ui.favorites.insert("02-sample.png".to_string());
+        let _ = compare(&mut full_renderer, &mut layered, &mut target, &ui, &scene);
+
+        ui.view = ViewMode::Carousel;
+        ui.hover = Hover::None;
+        let _ = compare(&mut full_renderer, &mut layered, &mut target, &ui, &scene);
+
+        ui.show_help = true;
+        let update = compare(&mut full_renderer, &mut layered, &mut target, &ui, &scene);
+        assert!(matches!(update, FrameUpdate::Full));
+        ui.show_help = false;
+        let update = compare(&mut full_renderer, &mut layered, &mut target, &ui, &scene);
+        assert!(matches!(update, FrameUpdate::Full));
+
+        ui.tag_edit = Some(crate::ui::TagEdit {
+            name: "02-sample.png".to_string(),
+            input: "sky, blue".to_string(),
+            caret: 9,
+        });
+        let update = compare(&mut full_renderer, &mut layered, &mut target, &ui, &scene);
+        assert!(matches!(update, FrameUpdate::Full));
+    }
+
+    #[test]
+    fn damage_fallback_renders_full() {
+        let mut renderer = Renderer::new();
+        renderer.damage_enabled = false;
+        let ui = golden_ui(ViewMode::Grid);
+        let thumbs = HashMap::new();
+        let scene = golden_scene(&thumbs);
+        let expected = renderer.render_scaled(640, 360, 1.0, &ui, &scene).unwrap();
+        let mut target = Pixmap::new(640, 360).unwrap();
+        let update = renderer
+            .render_layered(&mut target, 640, 360, 1.0, &ui, &scene)
+            .unwrap();
+        assert!(matches!(update, FrameUpdate::Full));
+        let max_diff = expected
+            .data()
+            .iter()
+            .zip(target.data().iter())
+            .map(|(a, b)| (i32::from(*a) - i32::from(*b)).abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 2,
+            "fallback differs from full render: {max_diff}"
+        );
     }
 
     #[test]

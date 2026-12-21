@@ -1,5 +1,6 @@
 mod config;
 mod ipc;
+mod library;
 mod render;
 mod text;
 mod theme;
@@ -246,7 +247,7 @@ fn render_cli(raw_args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
     let mut out: Option<PathBuf> = None;
     let mut width: u32 = 1920;
     let mut height: u32 = 1080;
-    let mut scale: u32 = 1;
+    let mut scale: f32 = 1.0;
     let mut grid = false;
     let mut query: Option<String> = None;
     let mut filter: Option<String> = None;
@@ -282,11 +283,11 @@ fn render_cli(raw_args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
                 height = value;
             }
             "--scale" => {
-                let value: u32 = take_value(&args, &mut index, "--scale")?
+                let value: f32 = take_value(&args, &mut index, "--scale")?
                     .parse()
-                    .map_err(|_| "--scale: expected integer")?;
-                if !(1..=4).contains(&value) {
-                    return Err("--scale: out of range 1..=4".into());
+                    .map_err(|_| "--scale: expected number")?;
+                if !(0.5..=4.0).contains(&value) {
+                    return Err("--scale: out of range 0.5..=4".into());
                 }
                 scale = value;
             }
@@ -376,7 +377,7 @@ fn render_cli(raw_args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut renderer = Renderer::new();
-    let (physical_w, physical_h) = render::physical_size(width, height, scale as f32);
+    let (physical_w, physical_h) = render::physical_size(width, height, scale);
     let current_image = ui
         .selected_path()
         .and_then(|path| wallpapers::load_full(&path, physical_w, physical_h).ok());
@@ -388,15 +389,16 @@ fn render_cli(raw_args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
         background: background.as_ref(),
         background_fade: None,
         card_x: None,
+        animating: false,
     };
 
     if let Some(bench) = bench {
         let mut shm_backing = vec![0u8; (physical_w as usize) * (physical_h as usize) * 4];
-        let _ = renderer.render_scaled(width, height, scale as f32, &ui, &scene);
+        let _ = renderer.render_scaled(width, height, scale, &ui, &scene);
         let mut durations = Vec::with_capacity(bench);
         for _ in 0..bench {
             let start = Instant::now();
-            if let Some(pixmap) = renderer.render_scaled(width, height, scale as f32, &ui, &scene) {
+            if let Some(pixmap) = renderer.render_scaled(width, height, scale, &ui, &scene) {
                 if shm_backing.len() == pixmap.data().len() {
                     render::swizzle_argb(&mut shm_backing, pixmap.data());
                 }
@@ -410,7 +412,7 @@ fn render_cli(raw_args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
         let p95 = durations[((durations.len() as f64 * 0.95) as usize).min(durations.len() - 1)];
         let avg: f64 = durations.iter().sum::<f64>() / durations.len() as f64;
         println!(
-            "{} frames, min {:.2} median {:.2} p95 {:.2} max {:.2} avg {:.2} ms/frame (render + ARGB swizzle; {}x{} logical, {}x{} px, scale {}x, {})",
+            "{} frames, min {:.2} median {:.2} p95 {:.2} max {:.2} avg {:.2} ms/frame (render + ARGB swizzle; {}x{} logical, {}x{} px, scale {:.2}x, {})",
             bench,
             min,
             median,
@@ -429,7 +431,7 @@ fn render_cli(raw_args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
 
     let out = out.ok_or("render: --out FILE is required")?;
     let pixmap = renderer
-        .render_scaled(width, height, scale as f32, &ui, &scene)
+        .render_scaled(width, height, scale, &ui, &scene)
         .ok_or("render failed")?;
     if let Some(parent) = Path::new(&out).parent() {
         if !parent.as_os_str().is_empty() {

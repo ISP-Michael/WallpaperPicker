@@ -24,6 +24,7 @@ pub struct Item {
     pub sort_key: String,
     pub thumb: PathBuf,
     pub cache_key: u64,
+    pub modified: u64,
     pub category: usize,
     pub classified: bool,
 }
@@ -129,12 +130,19 @@ pub fn scan(dir: &Path) -> ScanOutcome {
         let name = name_os.to_string_lossy().into_owned();
         let sort_key = name.to_lowercase();
         let key = cache_key(&path, &meta);
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
         items.push(Item {
             path,
             name,
             sort_key,
             thumb: thumb_path_for(key),
             cache_key: key,
+            modified,
             category: 9,
             classified: false,
         });

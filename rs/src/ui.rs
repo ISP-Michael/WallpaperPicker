@@ -1,5 +1,8 @@
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+use crate::library::SortMode;
 use crate::theme::{CATEGORIES, Theme};
 use crate::wallpapers::{self, Item, ScanOutcome};
 
@@ -259,11 +262,22 @@ impl Frame {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct TagEdit {
+    pub name: String,
+    pub input: String,
+    pub caret: usize,
+}
+
 pub struct UiState {
     pub theme: Theme,
     pub all: Vec<Item>,
     pub filtered: Vec<usize>,
     pub selected: usize,
+    pub favorites: HashSet<String>,
+    pub tags: HashMap<String, Vec<String>>,
+    pub sort: SortMode,
+    pub tag_edit: Option<TagEdit>,
     pub remembered: Option<PathBuf>,
     pub query: String,
     pub caret: usize,
@@ -286,6 +300,25 @@ pub struct UiState {
     pub scan_error: Option<String>,
 }
 
+fn compare_items(a: &Item, b: &Item, favorites: &HashSet<String>, sort: SortMode) -> Ordering {
+    let by_name = || {
+        a.sort_key
+            .cmp(&b.sort_key)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.path.cmp(&b.path))
+    };
+    match sort {
+        SortMode::Name => by_name(),
+        SortMode::NameDesc => by_name().reverse(),
+        SortMode::Recent => b.modified.cmp(&a.modified).then_with(by_name),
+        SortMode::Favorites => {
+            let fav_a = favorites.contains(&a.name);
+            let fav_b = favorites.contains(&b.name);
+            fav_b.cmp(&fav_a).then_with(by_name)
+        }
+    }
+}
+
 impl UiState {
     pub fn new() -> Self {
         Self {
@@ -293,6 +326,10 @@ impl UiState {
             all: Vec::new(),
             filtered: Vec::new(),
             selected: 0,
+            favorites: HashSet::new(),
+            tags: HashMap::new(),
+            sort: SortMode::Name,
+            tag_edit: None,
             remembered: None,
             query: String::new(),
             caret: 0,
@@ -328,6 +365,7 @@ impl UiState {
         self.hover_t = 1.0;
         self.select_t = 1.0;
         self.show_help = false;
+        self.tag_edit = None;
         self.remembered = None;
         self.scroll_row = 0;
     }
@@ -360,7 +398,21 @@ impl UiState {
 
     pub fn rebuild(&mut self, keep: Option<PathBuf>) {
         let desired = keep.or_else(|| self.remembered.clone());
-        let needle = self.query.trim().to_lowercase();
+        let mut text_tokens = Vec::new();
+        let mut tag_tokens = Vec::new();
+        let mut want_favorite = false;
+        for token in self.query.split_whitespace() {
+            let lower = token.to_lowercase();
+            if lower == "#fav" || lower == "is:fav" || lower == "is:favorite" {
+                want_favorite = true;
+            } else if let Some(tag) = lower.strip_prefix('#') {
+                if !tag.is_empty() {
+                    tag_tokens.push(tag.to_string());
+                }
+            } else {
+                text_tokens.push(lower);
+            }
+        }
 
         self.filtered = self
             .all
@@ -368,11 +420,27 @@ impl UiState {
             .enumerate()
             .filter(|(_, item)| {
                 let color_ok = self.color_filter == 0 || item.category == self.color_filter;
-                let text_ok = needle.is_empty() || item.sort_key.contains(&needle);
-                color_ok && text_ok
+                let text_ok = if text_tokens.is_empty() {
+                    true
+                } else {
+                    text_tokens
+                        .iter()
+                        .all(|token| item.sort_key.contains(token))
+                };
+                let favorite_ok = !want_favorite || self.favorites.contains(&item.name);
+                let tags_ok = tag_tokens.iter().all(|wanted| {
+                    self.tags
+                        .get(&item.name)
+                        .is_some_and(|tags| tags.iter().any(|tag| tag == wanted))
+                });
+                color_ok && text_ok && favorite_ok && tags_ok
             })
             .map(|(index, _)| index)
-            .collect();
+            .collect::<Vec<_>>();
+        let favorites = &self.favorites;
+        let sort = self.sort;
+        self.filtered
+            .sort_by(|&a, &b| compare_items(&self.all[a], &self.all[b], favorites, sort));
 
         let mut selected = desired.and_then(|path| {
             self.filtered
@@ -874,6 +942,7 @@ mod tests {
             sort_key: format!("{i:02}.jpg"),
             thumb: PathBuf::from(format!("/tmp/thumbs/{i:02}.jpg")),
             cache_key: i as u64,
+            modified: (100 - i) as u64,
             category: (i % 9) + 1,
             classified: true,
         }
@@ -1008,6 +1077,40 @@ mod tests {
         // A few pixels above the 18px circle still hit the dot (12px reach).
         assert_eq!(frame.bar_hover(cx, cy + 11.0), Some(Hover::Dot(3)));
         assert_eq!(frame.bar_hover(cx, cy + 16.0), Some(Hover::None));
+    }
+
+    #[test]
+    fn favorites_and_tag_filters() {
+        let mut ui = ui_with(6);
+        ui.favorites.insert("02.jpg".to_string());
+        ui.tags.insert(
+            "04.jpg".to_string(),
+            vec!["sky".to_string(), "blue".to_string()],
+        );
+        ui.set_query("#fav".into());
+        assert_eq!(ui.filtered, vec![2]);
+        ui.set_query("#sky".into());
+        assert_eq!(ui.filtered, vec![4]);
+        ui.set_query("#fav #sky".into());
+        assert!(ui.filtered.is_empty());
+        ui.set_query("03".into());
+        assert_eq!(ui.filtered, vec![3]);
+    }
+
+    #[test]
+    fn sort_modes_order_items() {
+        let mut ui = ui_with(5);
+        ui.sort = SortMode::NameDesc;
+        ui.rebuild(None);
+        assert_eq!(ui.filtered, vec![4, 3, 2, 1, 0]);
+        ui.sort = SortMode::Recent;
+        ui.rebuild(None);
+        assert_eq!(ui.filtered, vec![0, 1, 2, 3, 4]);
+        ui.favorites.insert("03.jpg".to_string());
+        ui.sort = SortMode::Favorites;
+        ui.rebuild(None);
+        assert_eq!(ui.filtered[0], 3);
+        assert_eq!(ui.filtered.len(), 5);
     }
 
     #[test]
