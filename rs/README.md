@@ -8,7 +8,7 @@ QML/Quickshell в корне репозитория — legacy fallback, осн�
 ```bash
 cd ~/Data/Projects/WallpaperPicker/rs
 nix develop .. --command cargo build --release   # release (версия 1.0.0)
-nix develop .. --command cargo test              # 39 тестов: unit + golden/perf/fuzz/layered
+nix develop .. --command cargo test              # 41 тест: unit + golden/perf/fuzz/layered
 ./run.sh toggle|open|close|reload|ping|status|trim|theme-toggle|quit
 ./run.sh apply /abs/path/to/wallpaper.jpg
 ```
@@ -37,9 +37,13 @@ noctalia/fontconfig, `MALLOC_ARENA_MAX=2`), `profile.lua` вызывает
   анимация кольца выбранной точки (180 мс), при наведении — тултипы. В поиске
   есть кнопка очистки `✕`; пока грузятся превью, в подсказке крутится спиннер.
   `?` открывает панель подсказок, клик/`Esc` её закрывают; toast-ошибки
-  скрываются через 4 с.
+  скрываются через 4 с. Интерфейс рисуется с логическим zoom **1.25×**:
+  капсула ~1050×58, шрифты и плашки на 25% крупнее, при этом рендер идёт в
+  физический буфер (текст/формы не апскейлятся — чёткость сохраняется).
 - Coverflow: текущая 900×420 (из полноразмерного кадра), боковые 135×420
-  (из превью), скос 30, анимация 110 мс. Сетка: 5 колонок, кэш плиток.
+  (из превью), скос 30, анимация 110 мс. Сетка: 5 колонок, кэш плиток;
+  прокрутка в сетке (колесо/PgUp/PgDn/переход на другую строку) плавная —
+  160 мс OutCubic по визуальному offset строк с клипом по `grid.rect`.
 - Текущие обои отмечены пилюлей `Now` в карусели и сетке; избранные — звёздочкой `★`.
 - Библиотека (`f` — избранное, `s` — сортировка, `t` — теги): хранится в
   `~/.local/state/wallpaper-picker/library.json` (favorites по имени файла, tags
@@ -168,7 +172,7 @@ noctalia/fontconfig, `MALLOC_ARENA_MAX=2`), `profile.lua` вызывает
 
 ## Тесты
 
-`nix develop .. --command cargo test` — 39 тестов: `Color::hex` (ASCII +
+`nix develop .. --command cargo test` — 41 тест: `Color::hex` (ASCII +
 fuzz), hue-границы, `elide_middle` (узкие ширины + fuzz), `ipc::parse`
 (пробелы/кавычки + fuzz), геометрия капсулы на 4 разрешениях, hit-test сетки
 (под сеткой, зазоры, underflow), `rows_visible`, сохранение выбора через
@@ -180,7 +184,9 @@ fuzz), hue-границы, `elide_middle` (узкие ширины + fuzz), `ipc
 RSS тестового процесса, golden PNG (карусель/сетка, пропускаются если в
 окружении нет DejaVu Sans — например в sandbox Nix build), нормализация тегов/
 сортировки/избранного, фильтры `#tag`/`#fav`, layered vs full рендер и
-fallback `damage_enabled=false`. Golden обновить: `WP_BLESS_GOLDEN=1 cargo test golden`.
+fallback `damage_enabled=false`, тест `ui_canvas_size` (zoom 1.25 + fractional
+масштаб дают согласованный физический canvas), easing `GridScrollAnimation`.
+Golden обновить: `WP_BLESS_GOLDEN=1 cargo test golden`.
 
 ## Ограничения (актуально)
 

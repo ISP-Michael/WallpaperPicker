@@ -84,6 +84,39 @@ pub fn physical_size(width: u32, height: u32, scale: f32) -> (u32, u32) {
     )
 }
 
+/// Logical UI zoom: layout uses a smaller logical canvas while the renderer
+/// paints at `scale * UI_ZOOM`, so text/pills are 25% larger and still crisp.
+pub const UI_ZOOM: f32 = 1.25;
+
+pub fn render_canvas_size(width: u32, height: u32, scale: f32) -> (u32, u32) {
+    let display_scale = normalize_scale(scale);
+    let (ui_w, ui_h) = ui_canvas_size(width, height, display_scale);
+    let total = normalize_scale(display_scale * UI_ZOOM);
+    physical_size(ui_w, ui_h, total)
+}
+
+pub fn ui_canvas_size(width: u32, height: u32, scale: f32) -> (u32, u32) {
+    let display_scale = normalize_scale(scale);
+    let total = normalize_scale(display_scale * UI_ZOOM);
+    let target = physical_size(width, height, display_scale);
+    fn solve(target_px: u32, total: f32) -> u32 {
+        let base = ((target_px as f32) / total).round().max(1.0) as u32;
+        for delta in 0..=4u32 {
+            for candidate in [
+                base.saturating_add(delta).max(1),
+                base.saturating_sub(delta).max(1),
+            ] {
+                let px = (candidate as f32 * total).round().max(1.0) as u32;
+                if px == target_px {
+                    return candidate;
+                }
+            }
+        }
+        base
+    }
+    (solve(target.0, total), solve(target.1, total))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DamageRect {
     pub x: u32,
@@ -115,6 +148,7 @@ struct ContentKey {
     scan_error: Option<String>,
     media_sig: u64,
     favorites_sig: u64,
+    grid_scroll: Option<u32>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -179,6 +213,7 @@ pub struct Scene<'a> {
     pub background_fade: Option<(&'a Pixmap, f32)>,
     pub card_x: Option<&'a HashMap<u64, f32>>,
     pub animating: bool,
+    pub grid_scroll: Option<f32>,
 }
 
 impl Renderer {
@@ -348,8 +383,11 @@ impl Renderer {
         thumbs: &HashMap<PathBuf, Pixmap>,
         current_image: Option<&Pixmap>,
     ) {
+        let display_scale = normalize_scale(scale);
+        let (ui_w, ui_h) = ui_canvas_size(width, height, display_scale);
+        let scale = normalize_scale(display_scale * UI_ZOOM);
         let _guard = ScaleGuard::new(scale);
-        let frame = ui.frame(width, height);
+        let frame = ui.frame(ui_w, ui_h);
         for (index, delta) in ui.visible_carousel() {
             let Some(&item_index) = ui.filtered.get(index) else {
                 continue;
@@ -426,13 +464,15 @@ impl Renderer {
         ui: &UiState,
         scene: &Scene,
     ) -> Option<Pixmap> {
-        let scale = normalize_scale(scale);
-        let (physical_w, physical_h) = physical_size(width, height, scale);
+        let display_scale = normalize_scale(scale);
+        let (physical_w, physical_h) = render_canvas_size(width, height, display_scale);
         if physical_w == 0 || physical_h == 0 || physical_w > 8192 || physical_h > 8192 {
             return None;
         }
+        let (ui_w, ui_h) = ui_canvas_size(width, height, display_scale);
+        let render_scale = normalize_scale(display_scale * UI_ZOOM);
         let mut pixmap = Pixmap::new(physical_w, physical_h)?;
-        if !self.draw_scaled(&mut pixmap, width, height, scale, ui, scene) {
+        if !self.draw_scaled(&mut pixmap, ui_w, ui_h, render_scale, ui, scene) {
             return None;
         }
         Some(pixmap)
@@ -504,7 +544,7 @@ impl Renderer {
         } else {
             match ui.view {
                 ViewMode::Carousel => self.draw_carousel(pixmap, frame, ui, scene),
-                ViewMode::Grid => self.draw_grid(pixmap, frame, ui, scene.thumbs),
+                ViewMode::Grid => self.draw_grid(pixmap, frame, ui, scene),
             }
         }
     }
@@ -599,6 +639,7 @@ impl Renderer {
             scan_error: ui.scan_error.clone(),
             media_sig: sig,
             favorites_sig: fav_sig,
+            grid_scroll: scene.grid_scroll.map(f32::to_bits),
         }
     }
 
@@ -634,8 +675,12 @@ impl Renderer {
             return false;
         }
         let bar = frame.bar.rect;
-        let pw = (bar.w * scale).round().max(1.0) as u32;
-        let ph = (bar.h * scale).round().max(1.0) as u32;
+        let origin_x = (bar.x * scale).floor();
+        let origin_y = (bar.y * scale).floor();
+        let right = ((bar.x + bar.w) * scale).ceil();
+        let bottom = ((bar.y + bar.h) * scale).ceil();
+        let pw = (right - origin_x).max(1.0) as u32;
+        let ph = (bottom - origin_y).max(1.0) as u32;
         if pw > 4096 || ph > 4096 {
             return false;
         }
@@ -650,7 +695,7 @@ impl Renderer {
             },
         };
         {
-            let _guard = ScaleGuard::with_offset(scale, bar.x, bar.y);
+            let _guard = ScaleGuard::with_offset(scale, origin_x / scale, origin_y / scale);
             self.draw_bar(&mut cache, frame, ui);
         }
         self.bar_cache = Some(cache);
@@ -733,11 +778,15 @@ impl Renderer {
         ui: &UiState,
         scene: &Scene,
     ) -> Option<FrameUpdate> {
-        let scale = normalize_scale(scale);
-        let (physical_w, physical_h) = physical_size(width, height, scale);
+        let display_scale = normalize_scale(scale);
+        let (physical_w, physical_h) = render_canvas_size(width, height, display_scale);
         if target.width() != physical_w || target.height() != physical_h {
             return None;
         }
+        let (ui_w, ui_h) = ui_canvas_size(width, height, display_scale);
+        let width = ui_w;
+        let height = ui_h;
+        let scale = normalize_scale(display_scale * UI_ZOOM);
         let modal_active = ui.show_help || ui.tag_edit.is_some();
         if !self.damage_enabled || modal_active || self.last_modal {
             if !self.draw_scaled(target, width, height, scale, ui, scene) {
@@ -867,11 +916,13 @@ impl Renderer {
 
         if self.bar_cache.is_some() {
             let bar = frame.bar.rect;
+            let origin_x = (bar.x * scale).floor();
+            let origin_y = (bar.y * scale).floor();
             let bar_phys = DamageRect {
-                x: (bar.x * scale).floor().max(0.0) as u32,
-                y: (bar.y * scale).floor().max(0.0) as u32,
-                w: (bar.w * scale).ceil().max(1.0) as u32,
-                h: (bar.h * scale).ceil().max(1.0) as u32,
+                x: origin_x.max(0.0) as u32,
+                y: origin_y.max(0.0) as u32,
+                w: (((bar.x + bar.w) * scale).ceil() - origin_x).max(1.0) as u32,
+                h: (((bar.y + bar.h) * scale).ceil() - origin_y).max(1.0) as u32,
             };
             if full {
                 if let Some(cache) = self.bar_cache.as_ref() {
@@ -1506,24 +1557,37 @@ impl Renderer {
         );
     }
 
-    fn draw_grid(
-        &mut self,
-        pixmap: &mut Pixmap,
-        frame: &Frame,
-        ui: &UiState,
-        thumbs: &HashMap<PathBuf, Pixmap>,
-    ) {
+    fn draw_grid(&mut self, pixmap: &mut Pixmap, frame: &Frame, ui: &UiState, scene: &Scene) {
         let grid = &frame.grid;
         let theme = &ui.theme;
+        let thumbs = scene.thumbs;
+        let visual = scene.grid_scroll.unwrap_or(grid.scroll_row as f32);
+        let cols = grid.cols.max(1);
+        let start_row = (visual.floor().max(0.0) as usize).min(grid.scroll_row);
+        let rows_span = (grid.rect.h / grid.cell_h.max(1.0)).ceil() as usize + 2;
+        let start_index = start_row * cols;
+        let end_index = ((start_row + rows_span + 1) * cols).min(ui.filtered.len());
         let mut keep_tiles = HashSet::new();
-        for index in grid.visible_range(ui.filtered.len()) {
+        for index in start_index..end_index {
             let Some(&item_index) = ui.filtered.get(index) else {
                 continue;
             };
             let item = &ui.all[item_index];
-            let Some(tile) = grid.tile_rect(index) else {
-                continue;
+            let row = index / cols;
+            let col = index % cols;
+            let tile = Rect {
+                x: grid.rect.x + col as f32 * grid.cell_w,
+                y: grid.rect.y + (row as f32 - visual) * grid.cell_h,
+                w: grid.cell_w - 12.0,
+                h: grid.cell_h - 12.0,
             };
+            if tile.w <= 0.0
+                || tile.h <= 0.0
+                || tile.y + tile.h <= grid.rect.y
+                || tile.y >= grid.rect.bottom()
+            {
+                continue;
+            }
             let selected = index == ui.selected;
             let hovered = ui.hover == Hover::Tile(index);
             let is_current = ui.current.as_deref() == Some(item.path.as_path());
@@ -2725,6 +2789,7 @@ mod tests {
             background_fade: None,
             card_x: None,
             animating: false,
+            grid_scroll: None,
         }
     }
 
@@ -2804,6 +2869,33 @@ mod tests {
                 rss_mb < budget,
                 "test process RSS {rss_mb:.1} MB exceeds budget {budget:.0} MB"
             );
+        }
+    }
+
+    #[test]
+    fn ui_canvas_size_matches_physical_dims() {
+        for (w, h) in [
+            (1920u32, 1080u32),
+            (1366, 768),
+            (800, 600),
+            (720, 1280),
+            (640, 360),
+            (2560, 1440),
+            (3840, 2160),
+        ] {
+            for scale in [1.0f32, 1.25, 1.5, 2.0] {
+                let (ui_w, ui_h) = ui_canvas_size(w, h, scale);
+                let total = normalize_scale(scale * UI_ZOOM);
+                let canvas = physical_size(ui_w, ui_h, total);
+                let expected = physical_size(w, h, scale);
+                assert_eq!(render_canvas_size(w, h, scale), canvas);
+                assert!(
+                    (canvas.0 as i32 - expected.0 as i32).abs() <= 1
+                        && (canvas.1 as i32 - expected.1 as i32).abs() <= 1,
+                    "size {w}x{h} scale {scale}: canvas {canvas:?} vs expected {expected:?}"
+                );
+                assert!(ui_w >= 1 && ui_h >= 1);
+            }
         }
     }
 

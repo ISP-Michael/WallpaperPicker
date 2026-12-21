@@ -377,7 +377,7 @@ fn render_cli(raw_args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut renderer = Renderer::new();
-    let (physical_w, physical_h) = render::physical_size(width, height, scale);
+    let (physical_w, physical_h) = render::render_canvas_size(width, height, scale);
     let current_image = ui
         .selected_path()
         .and_then(|path| wallpapers::load_full(&path, physical_w, physical_h).ok());
@@ -390,6 +390,7 @@ fn render_cli(raw_args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
         background_fade: None,
         card_x: None,
         animating: false,
+        grid_scroll: None,
     };
 
     if let Some(bench) = bench {

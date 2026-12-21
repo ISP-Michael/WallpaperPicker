@@ -98,6 +98,8 @@ pub struct Daemon {
     bg_job: Option<BackgroundJob>,
     bg_gen: u64,
     card_anim: HashMap<u64, CardAnimation>,
+    grid_scroll_anim: Option<GridScrollAnimation>,
+    grid_scroll_target: f32,
     frame_pending: bool,
     needs_redraw: bool,
     instant: bool,
@@ -165,6 +167,29 @@ impl CardAnimation {
 
     fn running(&self, now: Instant) -> bool {
         now.duration_since(self.start).as_secs_f32() < 0.110 && (self.from - self.to).abs() > 0.1
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GridScrollAnimation {
+    from: f32,
+    to: f32,
+    start: Instant,
+}
+
+impl GridScrollAnimation {
+    const DURATION: f32 = 0.16;
+
+    fn value(&self, now: Instant) -> f32 {
+        let elapsed = now.duration_since(self.start).as_secs_f32();
+        let t = (elapsed / Self::DURATION).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - t).powi(3);
+        self.from + (self.to - self.from) * eased
+    }
+
+    fn running(&self, now: Instant) -> bool {
+        now.duration_since(self.start).as_secs_f32() < Self::DURATION
+            && (self.from - self.to).abs() > 0.005
     }
 }
 
@@ -290,6 +315,8 @@ impl Daemon {
             bg_job: None,
             bg_gen: 0,
             card_anim: HashMap::new(),
+            grid_scroll_anim: None,
+            grid_scroll_target: 0.0,
             frame_pending: false,
             needs_redraw: false,
             instant: false,
@@ -463,10 +490,11 @@ impl Daemon {
     }
 
     fn after_filter_change(&mut self) {
-        let frame = self.ui.frame(self.width.max(1), self.height.max(1));
+        let frame = self.ui_frame();
         if self.ui.view == ViewMode::Grid {
             self.ui.ensure_grid_visible(&frame.grid);
         }
+        self.sync_grid_scroll_animation();
         if self.visible {
             self.ensure_background();
         }
@@ -558,6 +586,8 @@ impl Daemon {
         self.ui.hover_t = 1.0;
         self.ui.select_t = 1.0;
         self.card_anim.clear();
+        self.grid_scroll_anim = None;
+        self.grid_scroll_target = 0.0;
         self.background_fade = None;
         self.background = None;
         self.bg_job = None;
@@ -625,10 +655,11 @@ impl Daemon {
                     .clone()
                     .or_else(|| self.ui.selected_path());
                 self.ui.rebuild(keep);
-                let frame = self.ui.frame(self.width.max(1), self.height.max(1));
+                let frame = self.ui_frame();
                 if self.ui.view == ViewMode::Grid {
                     self.ui.ensure_grid_visible(&frame.grid);
                 }
+                self.sync_grid_scroll_animation();
                 self.spawn_thumb_worker();
                 self.schedule_redraw();
             }
@@ -877,7 +908,27 @@ impl Daemon {
     }
 
     fn physical_size(&self) -> (u32, u32) {
-        crate::render::physical_size(self.width.max(1), self.height.max(1), self.render_scale())
+        crate::render::render_canvas_size(
+            self.width.max(1),
+            self.height.max(1),
+            self.render_scale(),
+        )
+    }
+
+    fn ui_size(&self) -> (u32, u32) {
+        crate::render::ui_canvas_size(self.width.max(1), self.height.max(1), self.render_scale())
+    }
+
+    fn ui_frame(&self) -> Frame {
+        let (width, height) = self.ui_size();
+        self.ui.frame(width, height)
+    }
+
+    fn map_pointer(&self, x: f32, y: f32) -> (f32, f32) {
+        let (ui_w, ui_h) = self.ui_size();
+        let width = self.width.max(1) as f32;
+        let height = self.height.max(1) as f32;
+        (x * ui_w as f32 / width, y * ui_h as f32 / height)
     }
 
     fn on_fractional_scale(&mut self, scale120: u32) {
@@ -889,6 +940,8 @@ impl Daemon {
         self.scale120 = scale120;
         self.renderer.clear_cache();
         self.card_anim.clear();
+        self.grid_scroll_anim = None;
+        self.grid_scroll_target = 0.0;
         self.background_fade = None;
         self.background = None;
         self.bg_job = None;
@@ -971,6 +1024,8 @@ impl Daemon {
         }
         self.ui.clear_for_open();
         self.reload_library(true);
+        self.grid_scroll_anim = None;
+        self.grid_scroll_target = self.ui.scroll_row as f32;
         self.last_selected = self.ui.selected;
         self.last_filter = self.ui.color_filter;
         self.visible = true;
@@ -988,6 +1043,8 @@ impl Daemon {
         self.ui.hover_t = 1.0;
         self.ui.select_t = 1.0;
         self.card_anim.clear();
+        self.grid_scroll_anim = None;
+        self.grid_scroll_target = 0.0;
         self.background_fade = None;
         self.background = None;
         self.bg_job = None;
@@ -1148,10 +1205,11 @@ impl Daemon {
         );
         self.reconcile_media();
         self.spawn_thumb_worker();
-        let frame = self.ui.frame(self.width.max(1), self.height.max(1));
+        let frame = self.ui_frame();
         if self.ui.view == ViewMode::Grid {
             self.ui.ensure_grid_visible(&frame.grid);
         }
+        self.sync_grid_scroll_animation();
         self.schedule_redraw();
     }
 
@@ -1417,10 +1475,16 @@ impl Daemon {
             .ui
             .selected_path()
             .and_then(|path| self.images.get(&path).cloned());
+        let now_anim = Instant::now();
         let card_animating = self
             .card_anim
             .values()
-            .any(|animation| animation.running(Instant::now()));
+            .any(|animation| animation.running(now_anim));
+        let grid_scroll = self
+            .grid_scroll_anim
+            .as_ref()
+            .filter(|animation| animation.running(now_anim))
+            .map(|animation| animation.value(now_anim));
         let scene = crate::render::Scene {
             thumbs: &self.thumbs,
             current_image: current_arc.as_deref(),
@@ -1428,6 +1492,7 @@ impl Daemon {
             background_fade: fade,
             card_x: Some(&card_x),
             animating: card_animating,
+            grid_scroll,
         };
         if self
             .frame_buf
@@ -1593,7 +1658,7 @@ impl Daemon {
             return;
         }
 
-        let frame = self.ui.frame(self.width, self.height);
+        let frame = self.ui_frame();
         let now = Instant::now();
         let mut visible = Vec::new();
 
@@ -1641,7 +1706,7 @@ impl Daemon {
     }
 
     fn card_positions(&self) -> HashMap<u64, f32> {
-        let frame = self.ui.frame(self.width, self.height);
+        let frame = self.ui_frame();
         let now = Instant::now();
 
         self.ui
@@ -1685,6 +1750,11 @@ impl Daemon {
                 .card_anim
                 .values()
                 .any(|animation| animation.running(now))
+            || self
+                .grid_scroll_anim
+                .as_ref()
+                .map(|animation| animation.running(now))
+                .unwrap_or(false)
     }
 
     fn request_frame(&mut self) {
@@ -1716,7 +1786,7 @@ impl Daemon {
         let Some((x, y)) = self.last_pointer else {
             return;
         };
-        let frame = self.ui.frame(self.width.max(1), self.height.max(1));
+        let frame = self.ui_frame();
         let hover = self.hit_at(&frame, x, y);
         if hover != self.ui.hover {
             self.ui.hover = hover;
@@ -1758,14 +1828,42 @@ impl Daemon {
     }
 
     fn selection_changed(&mut self) {
-        let frame = self.ui.frame(self.width.max(1), self.height.max(1));
+        let frame = self.ui_frame();
         if self.ui.view == ViewMode::Grid {
             self.ui.ensure_grid_visible(&frame.grid);
         }
+        self.sync_grid_scroll_animation();
         if self.visible {
             self.ensure_background();
         }
         self.schedule_redraw();
+    }
+
+    fn sync_grid_scroll_animation(&mut self) {
+        if self.ui.view != ViewMode::Grid {
+            self.grid_scroll_anim = None;
+            self.grid_scroll_target = self.ui.scroll_row as f32;
+            return;
+        }
+        let target = self.ui.scroll_row as f32;
+        if (target - self.grid_scroll_target).abs() < 0.001 {
+            return;
+        }
+        let now = Instant::now();
+        let from = match self.grid_scroll_anim {
+            Some(anim) if anim.running(now) => anim.value(now),
+            _ => self.grid_scroll_target,
+        };
+        self.grid_scroll_target = target;
+        if (from - target).abs() > 0.005 {
+            self.grid_scroll_anim = Some(GridScrollAnimation {
+                from,
+                to: target,
+                start: now,
+            });
+        } else {
+            self.grid_scroll_anim = None;
+        }
     }
 
     fn show_message(&mut self, message: String) {
@@ -1804,7 +1902,7 @@ impl Daemon {
     fn finish_search_filter(&mut self) {
         let keep = self.search_keep.take();
         self.ui.rebuild(keep);
-        let frame = self.ui.frame(self.width.max(1), self.height.max(1));
+        let frame = self.ui_frame();
         if self.ui.view == ViewMode::Grid {
             self.ui.ensure_grid_visible(&frame.grid);
         }
@@ -1923,7 +2021,7 @@ impl Daemon {
     }
 
     fn search_drag_update(&mut self, x: f32, anchor: usize) {
-        let frame = self.ui.frame(self.width.max(1), self.height.max(1));
+        let frame = self.ui_frame();
         let caret = self.search_caret_from_x(&frame, x);
         let (start, end) = if anchor <= caret {
             (anchor, caret)
@@ -2149,7 +2247,7 @@ impl Daemon {
         self.ui.tags = self.library.tags.clone();
         self.ui.sort = self.library.sort;
         self.ui.rebuild(keep);
-        let frame = self.ui.frame(self.width.max(1), self.height.max(1));
+        let frame = self.ui_frame();
         if self.ui.view == ViewMode::Grid {
             self.ui.ensure_grid_visible(&frame.grid);
         }
@@ -2274,7 +2372,7 @@ impl Daemon {
     }
 
     fn on_key_list(&mut self, event: KeyEvent, repeat: bool) {
-        let frame = self.ui.frame(self.width.max(1), self.height.max(1));
+        let frame = self.ui_frame();
         let cols = frame.grid.cols;
 
         if event.keysym == Keysym::Escape {
@@ -2509,7 +2607,7 @@ impl Daemon {
             return;
         }
         self.last_pointer = Some((x, y));
-        let frame = self.ui.frame(self.width.max(1), self.height.max(1));
+        let frame = self.ui_frame();
         let hover = self.hit_at(&frame, x, y);
         let mut redraw = false;
         match hover {
@@ -2631,7 +2729,7 @@ impl Daemon {
             return;
         }
         self.last_pointer = Some((x, y));
-        let frame = self.ui.frame(self.width.max(1), self.height.max(1));
+        let frame = self.ui_frame();
         if frame.bar.rect.contains(x, y) {
             return;
         }
@@ -2694,6 +2792,7 @@ impl Daemon {
         } else {
             self.ui
                 .scroll_grid(direction, &frame.grid, self.ui.filtered.len());
+            self.sync_grid_scroll_animation();
             self.ui.hover = Hover::None;
             self.schedule_redraw();
         }
@@ -2751,6 +2850,8 @@ impl CompositorHandler for Daemon {
         surface.set_buffer_scale(factor);
         self.renderer.clear_cache();
         self.card_anim.clear();
+        self.grid_scroll_anim = None;
+        self.grid_scroll_target = 0.0;
         self.background_fade = None;
         self.background = None;
         self.bg_job = None;
@@ -2900,9 +3001,10 @@ impl LayerShellHandler for Daemon {
         }
         if self.visible {
             if self.ui.view == ViewMode::Grid {
-                let frame = self.ui.frame(self.width, self.height);
+                let frame = self.ui_frame();
                 self.ui.ensure_grid_visible(&frame.grid);
             }
+            self.sync_grid_scroll_animation();
             if !resized && !self.needs_redraw && !self.frame_pending && self.background.is_some() {
                 return;
             }
@@ -3077,7 +3179,10 @@ impl PointerHandler for Daemon {
                 continue;
             }
 
-            let (x, y) = event.position;
+            let (raw_x, raw_y) = event.position;
+            let (mapped_x, mapped_y) = self.map_pointer(raw_x as f32, raw_y as f32);
+            let x = mapped_x as f64;
+            let y = mapped_y as f64;
             match &event.kind {
                 PointerEventKind::Enter { serial } => {
                     self.pointer_serial = Some(*serial);
@@ -3091,7 +3196,7 @@ impl PointerHandler for Daemon {
                 PointerEventKind::Press { button, .. } if *button == 0x110 => {
                     self.pressed = Some((x as f32, y as f32));
                     self.last_pointer = Some((x as f32, y as f32));
-                    let frame = self.ui.frame(self.width.max(1), self.height.max(1));
+                    let frame = self.ui_frame();
                     if frame.bar.search.contains(x as f32, y as f32) {
                         let caret = self.search_caret_from_x(&frame, x as f32);
                         self.ui.focus = Focus::Search;
@@ -3210,6 +3315,23 @@ smithay_client_toolkit::delegate_dispatch2!(Daemon);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid_scroll_animation_eases() {
+        let start = Instant::now();
+        let anim = GridScrollAnimation {
+            from: 0.0,
+            to: 2.0,
+            start,
+        };
+        assert!((anim.value(start) - 0.0).abs() < 0.001);
+        let mid = start + Duration::from_millis(80);
+        let value = anim.value(mid);
+        assert!(value > 1.0 && value < 2.0);
+        let end = start + Duration::from_millis(200);
+        assert!((anim.value(end) - 2.0).abs() < 0.001);
+        assert!(!anim.running(end));
+    }
 
     #[test]
     fn word_boundaries() {

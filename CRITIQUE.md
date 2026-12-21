@@ -7,8 +7,8 @@
 
 ## Статус исправлений (21.12.2026, код в рабочем дереве)
 
-Пункты P0-1..P0-12 и основной объём P1/P2 реализованы в `rs/src` и в системе
-(версия **1.0.0**), сборка release и **32 unit-теста** (включая golden/fuzz/perf/RSS)
+Пункты P0-1..P0-12, P1/P2 и раунды 3–4 реализованы в `rs/src` и в системе
+(версия **1.0.0**), сборка release и **41 тест** (включая golden/fuzz/perf/RSS/layered)
 проходят, `nix build .#default` собирает Rust-пакет и гоняет тесты; `/etc/nixos`
 пересобран и переключён 21.12.2026 11:22 (gen 272, `wallpaper-picker 1.0.0`, systemd user unit active, скрытый RSS 8 МБ).
 
@@ -68,7 +68,7 @@
   stderr демона в `~/.local/state/wallpaper-picker/daemon.log`; graceful quit:
   ответ, остановка цикла, teardown, удаление сокета; `serve` после `Daemon::new`.
 - **P0-12 (сборка/доки/тесты):** `flake.nix` собирает Rust-пакет
-  (`buildRustPackage`, `--locked`, `doCheck`, 32 теста) и `qml-picker` отдельно;
+  (`buildRustPackage`, `--locked`, `doCheck`, 41 тест) и `qml-picker` отдельно;
   `rs/run.sh` больше не собирает debug и передаёт все аргументы; обновлены
   `rs/README.md`, `RUST_HANDOFF.md` (historical-заметка), пометка в корневом
   README; 32 unit-теста проходят (`cargo test` и Nix build), `flake.lock` обновлён на nixpkgs 23bf328 (16.12.2026), версии Cargo/flake — 1.0.0.
@@ -82,8 +82,9 @@
   `make build`/`switch` прошли, сервис active (PID 1004425, VmRSS ~7 МБ),
   сокет 0600, IPC `status` отвечает. Поведение/флаги описаны в `rs/README.md`.
 - **P1 (сделано 21.12.2026, раунд 2):** поиск — выделение мышью/drag и клавиатурой, буфер, Ctrl-шорткаты, словные удаления, клик по позиции, очистка `✕`, debounce 100 мс через calloop-timer, лимит 256, ensure-visible после rebuild/reload/фильтра; клавиатура — `?` панель подсказок, `h/j/k/l` в сетке, Home/End/PgUp/PgDn в обеих модах, Shift+стрелки в сетке не меняют цвет; UI — hover-анимации (120 мс), анимация кольца выбранной точки (180 мс), тултипы, спиннер загрузки, toast с авто-скрытием 4 с; фон и full-кадры в физическом размере, `scale_factor_changed` + `preferred_buffer_scale` (1..4) + `--scale` в offscreen; watch каталога; negative-cache ошибок полного кадра/превью (сбрасывается reload/trim), ошибки в UI; производительность — кэш глифов/ширин/элизии, кэш карточек/плиток на числовых id, O(9) visible/hit, переиспользуемый `frame_buf`, AVX2/SSE2 swizzle `Argb8888`, векторный u16 fade, построчный `blit_card`, prewarm карточек, финальный кадр анимации, `configure` без лишнего draw; `--bench` включает render + ARGB swizzle и печатает формат/масштаб; логи с уровнями `[INFO]/[WARN]/[ERROR]`; `status` расширен (`scale`, `text_cache`, `thumb_errors`, `decode_failed`); `reload` возвращает ошибку скана; `trim` чистит кэши/full/negative-cache.
-- **P2 (сделано 21.12.2026, раунд 2):** golden PNG (карусель/сетка, `WP_BLESS_GOLDEN=1` для перегенерации), perf-тест бюджета рендера, RSS-бюджет в тесте + `rs/scripts/rss-check.sh` для живого юнита, fuzz-тесты `Color::hex`/`elide`/`ipc::parse`, CI `rs/scripts/ci.sh` (fmt + clippy `-D warnings` + 39 тестов) и `.github/workflows/ci.yml`; `theme-health.py` проверяет все 13 ролей M3, `settings.toml` mode против IPC и расхождение config-дефолта; QML — отдельный пакет `qml-picker` (legacy).
+- **P2 (сделано 21.12.2026, раунд 2):** golden PNG (карусель/сетка, `WP_BLESS_GOLDEN=1` для перегенерации), perf-тест бюджета рендера, RSS-бюджет в тесте + `rs/scripts/rss-check.sh` для живого юнита, fuzz-тесты `Color::hex`/`elide`/`ipc::parse`, CI `rs/scripts/ci.sh` (fmt + clippy `-D warnings` + 41 тест) и `.github/workflows/ci.yml`; `theme-health.py` проверяет все 13 ролей M3, `settings.toml` mode против IPC и расхождение config-дефолта; QML — отдельный пакет `qml-picker` (legacy).
 - **Раунд 3 (21.12.2026, после вопроса «доделаем всё?»):** дробный `wp_fractional_scale_v1` + `wp_viewporter` (render_scale = scale120/120, viewport source/destination, fallback на integer `preferred_buffer_scale`; offscreen `--scale 0.5..4`); библиотека обоев — избранное (`f`, ★ на карточке/плитке, `#fav`), теги (`t` модальный редактор, `#tag` в поиске, нормализация, `library.json`), сортировка (`s`: A-Z/Z-A/recent/favorites); кэш слоёв `content_cache` + `bar_cache` с offset-guard и damage regions (bar/hint/tooltip/toast копируются в SHM и `damage_buffer` частично; fallback `WP_DAMAGE=0`); исправлен баг кэша глифов (кэш был привязан к абсолютной позиции первого рендера); 39 тестов включая layered-vs-full и damage fallback; golden пересобран. Git: создан публичный `https://github.com/ISP-Michael/WallpaperPicker`, `main` запушен, локальный бэкап-бандл; `/etc/nixos` интеграция закоммичена локально (`691cfc0`, gen 273, switch 12:53, PID 1439394, скрытый RSS 8 МБ).
+- **Раунд 4 (21.12.2026):** UI zoom 1.25× (логический canvas 0.8×, рендер scale ×1.25 — крупнее капсула/текст/плашки без потери чёткости; `--scale` и golden пересчитаны; `ui_canvas_size` гарантирует согласованный физический canvas в т.ч. при fractional 1.25/1.5); плавная прокрутка сетки 160 мс OutCubic (`GridScrollAnimation`, визуальный offset строк, клип по grid.rect, `Scene.grid_scroll` в content key); аудит раунда нашёл и исправил: glyph-кэш был привязан к абсолютной позиции первого рендера (теперь относительные координаты — иначе при крупном UI/скролле глифы уезжали), bar_cache при дробном масштабе обрезался по floor/ceil без subpixel-origin (теперь origin floor + offset guard, layered-vs-full снова ≤2), несогласованность 1 px canvas при display 1.25×UI_ZOOM, удалён мёртвый `visible_range`.
 - **Осознанно не сделано (и почему):** IME/виртуальная клавиатура — нужен отдельный text-input/virtual-keyboard протокол и CJK-fallback шрифт, на ноутбуке с физической клавиатурой без тачскрина on-screen клавиатура не нужна; мультимонитор — одна overlay-поверхность на активном выходе, per-monitor выбор/расписание (автосмена обоев по таймеру) и просмотрщик — только по запросу; `--bench` не включает SHM attach/commit/fade/декоды (софтверный tiny-skia оставлен осознанно, 0% CPU в простое).
 
 ## 0. Что изменилось по сравнению с первым (free) разбором

@@ -162,14 +162,6 @@ impl GridLayout {
             h,
         })
     }
-
-    pub fn visible_range(&self, count: usize) -> std::ops::Range<usize> {
-        let cols = self.cols.max(1);
-        let start = (self.scroll_row * cols).min(count);
-        let rows = (self.rect.h / self.cell_h.max(1.0)).ceil() as usize + 1;
-        let end = ((self.scroll_row + rows) * cols).min(count);
-        start..end
-    }
 }
 
 pub struct Frame {
@@ -679,7 +671,7 @@ impl UiState {
         let width = width as f32;
         let height = height as f32;
 
-        let list_h = (height - 250.0).clamp(220.0, 420.0);
+        let list_h = (height - 250.0).clamp(140.0, 420.0);
         let current_w = (width - 120.0).clamp(320.0, 900.0);
         let bar_h = 46.0;
         let gap = 26.0;
