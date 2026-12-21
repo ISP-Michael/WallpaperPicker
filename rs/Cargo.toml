@@ -15,6 +15,7 @@ ab_glyph = "0.2"
 calloop = "0.14"
 calloop-wayland-source = "0.4"
 image = { version = "0.25", default-features = false, features = [
+  "bmp",
   "jpeg",
   "png",
   "webp",
@@ -30,3 +31,4 @@ wayland-client = "0.31"
 lto = "thin"
 codegen-units = 1
 strip = true
+overflow-checks = true

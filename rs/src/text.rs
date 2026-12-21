@@ -1,5 +1,7 @@
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
 use tiny_skia::Pixmap;
@@ -19,49 +21,87 @@ pub struct TextRenderer {
     bold: Option<FontVec>,
 }
 
-fn read_font(pattern: &str, fallbacks: &[&str]) -> Option<FontVec> {
-    if let Ok(out) = Command::new("fc-match").args(["-f", "%{file}", pattern]).output() {
-        if out.status.success() {
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if Path::new(&path).is_file() {
-                if let Ok(bytes) = std::fs::read(&path) {
-                    if let Ok(font) = FontVec::try_from_vec(bytes) {
-                        return Some(font);
-                    }
+fn fc_match_path(pattern: &str) -> Option<String> {
+    let mut child = Command::new("fc-match")
+        .args(["-f", "%{file}", pattern])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if started.elapsed() >= Duration::from_millis(600) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
                 }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
             }
         }
+    };
+    if !status.success() {
+        return None;
     }
+    let mut output = String::new();
+    child.stdout.take()?.read_to_string(&mut output).ok()?;
+    let path = output.trim().to_string();
+    if path.is_empty() { None } else { Some(path) }
+}
 
-    for path in fallbacks {
-        if let Ok(bytes) = std::fs::read(path) {
+fn read_font(pattern: &str, file_name: &str) -> Option<FontVec> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(path) = fc_match_path(pattern) {
+        candidates.push(path);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(
+            Path::new(&home)
+                .join("share/fonts/truetype/DejaVu")
+                .join(file_name)
+                .display()
+                .to_string(),
+        );
+    }
+    let user = std::env::var("USER").unwrap_or_default();
+    if !user.is_empty() {
+        candidates.push(format!(
+            "/etc/profiles/per-user/{user}/share/fonts/truetype/dejavu/{file_name}"
+        ));
+    }
+    candidates.push(format!(
+        "/run/current-system/sw/share/fonts/truetype/dejavu/{file_name}"
+    ));
+    candidates.push(format!("/usr/share/fonts/truetype/dejavu/{file_name}"));
+
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(&path) {
             if let Ok(font) = FontVec::try_from_vec(bytes) {
                 return Some(font);
             }
         }
     }
-
     None
 }
 
 impl TextRenderer {
     pub fn load() -> Self {
-        let regular = read_font(
-            "DejaVu Sans",
-            &[
-                "/run/current-system/sw/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-                "/etc/profiles/per-user/Michael/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            ],
-        );
-        let bold = read_font(
-            "DejaVu Sans:bold",
-            &[
-                "/run/current-system/sw/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-                "/etc/profiles/per-user/Michael/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            ],
-        );
+        let regular = read_font("DejaVu Sans", "DejaVuSans.ttf");
+        let bold = read_font("DejaVu Sans:bold", "DejaVuSans-Bold.ttf");
 
         Self { regular, bold }
+    }
+
+    pub fn font_ok(&self) -> bool {
+        self.regular.is_some() && self.bold.is_some()
     }
 
     fn font(&self, bold_weight: bool) -> Option<&FontVec> {
@@ -153,26 +193,26 @@ fn blend_pixel(pixmap: &mut Pixmap, x: f32, y: f32, color: Color, coverage: f32)
         return;
     }
 
-    let alpha = coverage * (color.a as f32 / 255.0);
+    let alpha = (coverage * (color.a as f32 / 255.0)).clamp(0.0, 1.0);
     if alpha <= 0.0 {
         return;
     }
 
     let index = ((py as u32 * pixmap.width() + px as u32) * 4) as usize;
     let data = pixmap.data_mut();
-    let source_alpha = color.a as f32 / 255.0;
+    let inverse = 1.0 - alpha;
 
+    // Premultiplied "over": source = color.rgb * alpha.
     for channel in 0..3 {
-        let src = match channel {
+        let source = match channel {
             0 => color.r,
             1 => color.g,
             _ => color.b,
-        } as f32
-            * source_alpha;
+        } as f32;
         let dst = data[index + channel] as f32;
-        data[index + channel] = (src * alpha + dst * (1.0 - alpha)).round() as u8;
+        data[index + channel] = (source * alpha + dst * inverse).round() as u8;
     }
 
     let dst_alpha = data[index + 3] as f32;
-    data[index + 3] = (255.0 * alpha + dst_alpha * (1.0 - alpha)).round() as u8;
+    data[index + 3] = (255.0 * alpha + dst_alpha * inverse).round().clamp(0.0, 255.0) as u8;
 }

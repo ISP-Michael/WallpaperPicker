@@ -1,19 +1,18 @@
 #!/usr/bin/env bash
-# Toggle the native picker through its Unix socket. Builds on first use.
+# Client wrapper for the native Rust wallpaper picker.
 set -euo pipefail
 
 dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-action="${1:-toggle}"
-
 bin="$dir/target/release/wallpaper-picker"
 if [[ ! -x "$bin" ]]; then
   bin="$dir/target/debug/wallpaper-picker"
 fi
-
 if [[ ! -x "$bin" ]]; then
-  export PATH="/etc/profiles/per-user/$(id -un)/bin:$PATH"
-  (cd "$dir" && nix develop .. --command cargo build)
-  bin="$dir/target/debug/wallpaper-picker"
+  echo "wallpaper-picker: build first: cd $dir && nix develop .. --command cargo build --release" >&2
+  exit 1
 fi
 
-exec "$bin" "$action"
+if [[ $# -eq 0 ]]; then
+  exec "$bin" toggle
+fi
+exec "$bin" "$@"

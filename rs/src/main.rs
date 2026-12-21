@@ -8,11 +8,13 @@ mod wallpapers;
 mod wayland;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use render::{Renderer, Scene};
+use theme::{PaletteSnapshot, CATEGORIES};
 use ui::{UiState, ViewMode};
 
 const USAGE: &str = "\
@@ -21,20 +23,49 @@ wallpaper-picker — нативный пикер обоев для Hyprland и N
 usage:
   wallpaper-picker [toggle|open|close|reload|ping|status|quit]
   wallpaper-picker apply <path>
-  wallpaper-picker daemon                 запустить демон в форграунде
+  wallpaper-picker theme-toggle
+  wallpaper-picker trim
+  wallpaper-picker daemon                 запустить демон на переднем плане
   wallpaper-picker render --out FILE      отрисовать кадр в PNG без Wayland
-                          [--width N] [--height N]
+                          [--width N] [--height N] [--grid]
+                          [--filter ID] [--query TEXT] [--select N]
+                          [--bench N]
 ";
 
+const RENDER_USAGE: &str = "\
+usage: wallpaper-picker render --out FILE
+       [--width N] [--height N] [--grid] [--filter ID]
+       [--query TEXT] [--select N] [--bench N]
+";
+
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let message = format!("panic: {info}");
+        config::log_line(&message);
+        eprintln!("wallpaper-picker: {message}");
+    }));
+}
+
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let first = args.first().map(String::as_str).unwrap_or("toggle");
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        // Keep glibc from creating many per-thread arenas that are never
+        // returned to the OS after short-lived worker threads exit.
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
+    install_panic_hook();
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let first = args
+        .first()
+        .and_then(|value| value.to_str())
+        .unwrap_or("toggle");
 
     match first {
         "help" | "-h" | "--help" => print!("{USAGE}"),
         "--version" | "-V" => println!("wallpaper-picker {}", env!("CARGO_PKG_VERSION")),
         "daemon" => {
             if let Err(err) = run_daemon() {
+                config::log_line(&format!("daemon error: {err}"));
                 eprintln!("wallpaper-picker: {err}");
                 std::process::exit(1);
             }
@@ -45,7 +76,35 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        _ => run_client(&args.join(" ")),
+        _ => match client_line(&args) {
+            Ok(line) => run_client(&line),
+            Err(err) => {
+                eprintln!("wallpaper-picker: {err}");
+                std::process::exit(1);
+            }
+        },
+    }
+}
+
+fn client_line(args: &[OsString]) -> Result<String, String> {
+    let Some(first) = args.first() else {
+        return Ok("toggle".to_string());
+    };
+    let first = first.to_str().ok_or("invalid UTF-8 argument")?;
+    match first {
+        "open" | "close" | "toggle" | "ping" | "status" | "reload" | "trim"
+        | "theme-toggle" | "quit" => Ok(first.to_string()),
+        "apply" => {
+            if args.len() != 2 {
+                return Err("usage: wallpaper-picker apply <path>".to_string());
+            }
+            let path = args[1].to_str().ok_or("apply: invalid UTF-8 path")?;
+            if path.is_empty() || path.contains('\n') || path.contains('\0') {
+                return Err("apply: invalid path".to_string());
+            }
+            Ok(format!("apply {path}"))
+        }
+        other => Err(format!("unknown command: {other}")),
     }
 }
 
@@ -59,27 +118,57 @@ fn run_client(line: &str) {
         eprintln!("wallpaper-picker: cannot find own executable");
         std::process::exit(1);
     };
+    let log_path = config::log_path();
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .ok();
 
-    let _ = Command::new(exe)
+    let mut command = Command::new(exe);
+    command
         .arg("daemon")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+        .stdout(Stdio::null());
+    if let Some(file) = log {
+        if let Ok(stderr) = file.try_clone() {
+            command.stderr(Stdio::from(stderr));
+        }
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            eprintln!("wallpaper-picker: cannot start daemon: {err}");
+            std::process::exit(1);
+        }
+    };
 
-    for _ in 0..100 {
-        std::thread::sleep(Duration::from_millis(50));
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            eprintln!("wallpaper-picker: daemon exited early ({status})");
+            std::process::exit(1);
+        }
         if let Ok(reply) = ipc::send(line) {
             report_reply(&reply);
             return;
         }
+        std::thread::sleep(Duration::from_millis(50));
     }
-
-    eprintln!("wallpaper-picker: daemon did not start");
+    let _ = child.kill();
+    let _ = child.wait();
+    eprintln!("wallpaper-picker: daemon did not start (see {})", log_path.display());
     std::process::exit(1);
 }
 
 fn report_reply(reply: &str) {
+    if reply.is_empty() {
+        eprintln!("wallpaper-picker: empty reply from daemon");
+        std::process::exit(1);
+    }
     if reply.starts_with("error") {
         eprintln!("wallpaper-picker: {reply}");
         std::process::exit(1);
@@ -95,9 +184,8 @@ fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     let qh = event_queue.handle();
 
     let (tx, rx) = calloop::channel::channel();
-    ipc::serve(tx.clone())?;
-
-    let mut daemon = wayland::Daemon::new(&globals, &qh, tx);
+    let mut daemon = wayland::Daemon::new(&globals, &qh, tx.clone())?;
+    let server = ipc::serve(tx)?;
     let mut event_loop: calloop::EventLoop<wayland::Daemon> = calloop::EventLoop::try_new()?;
     let handle = event_loop.handle();
 
@@ -106,8 +194,10 @@ fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         match queue.dispatch_pending(daemon) {
             Ok(count) => Ok(count),
             Err(err) => {
+                config::log_line(&format!("wayland dispatch failed: {err}"));
                 eprintln!("wallpaper-picker: wayland dispatch failed: {err}");
-                std::process::exit(1);
+                daemon.request_quit();
+                Ok(0)
             }
         }
     })?;
@@ -119,10 +209,32 @@ fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
 
     loop {
         event_loop.dispatch(None, &mut daemon)?;
+        if daemon.quit_requested() {
+            break;
+        }
     }
+    daemon.shutdown();
+    drop(server);
+    std::thread::sleep(Duration::from_millis(20));
+    Ok(())
 }
 
-fn render_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+fn take_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, String> {
+    *index += 1;
+    let Some(value) = args.get(*index) else {
+        return Err(format!("{flag}: missing value"));
+    };
+    if value.starts_with("--") {
+        return Err(format!("{flag}: missing value"));
+    }
+    Ok(value.clone())
+}
+
+fn render_cli(raw_args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = Vec::new();
+    for arg in raw_args {
+        args.push(arg.to_str().ok_or("render: invalid UTF-8 argument")?.to_string());
+    }
     let mut out: Option<PathBuf> = None;
     let mut width: u32 = 1920;
     let mut height: u32 = 1080;
@@ -130,118 +242,170 @@ fn render_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut query: Option<String> = None;
     let mut filter: Option<String> = None;
     let mut select: Option<usize> = None;
-    let mut bench: usize = 0;
+    let mut bench: Option<usize> = None;
     let mut index = 0;
 
     while index < args.len() {
         match args[index].as_str() {
+            "--help" | "-h" => {
+                print!("{RENDER_USAGE}");
+                return Ok(());
+            }
             "--out" => {
-                index += 1;
-                out = args.get(index).map(PathBuf::from);
+                out = Some(PathBuf::from(take_value(&args, &mut index, "--out")?));
             }
             "--width" => {
-                index += 1;
-                if let Some(value) = args.get(index) {
-                    width = value.parse()?;
+                let value: u32 = take_value(&args, &mut index, "--width")?
+                    .parse()
+                    .map_err(|_| "--width: expected integer")?;
+                if !(1..=8192).contains(&value) {
+                    return Err("--width: out of range 1..=8192".into());
                 }
+                width = value;
             }
             "--height" => {
-                index += 1;
-                if let Some(value) = args.get(index) {
-                    height = value.parse()?;
+                let value: u32 = take_value(&args, &mut index, "--height")?
+                    .parse()
+                    .map_err(|_| "--height: expected integer")?;
+                if !(1..=8192).contains(&value) {
+                    return Err("--height: out of range 1..=8192".into());
                 }
+                height = value;
             }
             "--grid" => grid = true,
             "--query" => {
-                index += 1;
-                query = args.get(index).cloned();
+                query = Some(take_value(&args, &mut index, "--query")?);
             }
             "--filter" => {
-                index += 1;
-                filter = args.get(index).cloned();
+                filter = Some(take_value(&args, &mut index, "--filter")?);
             }
             "--select" => {
-                index += 1;
-                select = args.get(index).and_then(|value| value.parse().ok());
+                let value: usize = take_value(&args, &mut index, "--select")?
+                    .parse()
+                    .map_err(|_| "--select: expected integer")?;
+                select = Some(value);
             }
             "--bench" => {
-                index += 1;
-                bench = args.get(index).and_then(|value| value.parse().ok()).unwrap_or(0);
+                let value: usize = take_value(&args, &mut index, "--bench")?
+                    .parse()
+                    .map_err(|_| "--bench: expected integer")?;
+                if value == 0 {
+                    return Err("--bench: must be > 0".into());
+                }
+                bench = Some(value);
             }
             other => return Err(format!("unknown render argument: {other}").into()),
         }
         index += 1;
     }
 
-    let Some(out) = out else {
+    if bench.is_none() && out.is_none() {
         return Err("render: --out FILE is required".into());
-    };
-
-    let mut ui = UiState::new();
-    ui.reload();
-
-    for item in &ui.all {
-        wallpapers::ensure_thumb(item);
     }
 
-    let mut thumbs = HashMap::new();
-    for index in 0..ui.all.len() {
-        if let Some(pixmap) = wallpapers::load_thumb(&mut ui.all[index]) {
-            thumbs.insert(ui.all[index].path.clone(), pixmap);
+    let snapshot = PaletteSnapshot::load();
+    let theme = snapshot.active();
+    let dir = config::wallpaper_dir();
+    let mut outcome = wallpapers::scan(&dir);
+    for item in &outcome.items {
+        if let Err(err) = wallpapers::ensure_thumb(item) {
+            eprintln!("wallpaper-picker: thumb {}: {err}", item.name);
         }
     }
-    ui.rebuild(ui.selected_path());
+    let mut thumbs = HashMap::new();
+    for item in &mut outcome.items {
+        match wallpapers::load_thumb(item) {
+            Ok((pixmap, category)) => {
+                item.category = category;
+                item.classified = true;
+                thumbs.insert(item.path.clone(), pixmap);
+            }
+            Err(err) => eprintln!("wallpaper-picker: thumb {}: {err}", item.name),
+        }
+    }
 
+    let mut ui = UiState::new();
+    ui.apply_library(
+        theme,
+        dir.display().to_string(),
+        outcome,
+        config::current_wallpaper(),
+        true,
+    );
     if let Some(query) = query {
         ui.set_query(query);
     }
     if let Some(filter) = filter {
-        if let Some(position) = crate::theme::CATEGORIES
-            .iter()
-            .position(|category| category.id == filter)
-        {
-            ui.set_filter(position);
-        }
+        let Some(position) = CATEGORIES.iter().position(|category| category.id == filter) else {
+            return Err(format!("--filter: unknown category {filter}").into());
+        };
+        ui.set_filter(position);
     }
     if let Some(position) = select {
-        ui.selected = position.min(ui.filtered.len().saturating_sub(1));
+        if ui.filtered.is_empty() || position >= ui.filtered.len() {
+            return Err("--select: index out of range".into());
+        }
+        ui.selected = position;
+        ui.remember_selection();
     }
     if grid {
         ui.view = ViewMode::Grid;
     }
 
     let layout = ui.frame(width, height);
-    ui.ensure_grid_visible(&layout.grid);
+    if ui.view == ViewMode::Grid {
+        ui.ensure_grid_visible(&layout.grid);
+    }
 
     let mut renderer = Renderer::new();
     let current_image = ui
         .selected_path()
-        .and_then(|path| wallpapers::load_full(&path));
+        .and_then(|path| wallpapers::load_full(&path, width, height).ok());
     let background = Renderer::build_background(current_image.as_ref(), width, height, &ui.theme);
     let scene = Scene {
         thumbs: &thumbs,
         current_image: current_image.as_ref(),
-        background: Some(&background),
+        background: background.as_ref(),
         background_fade: None,
         card_x: None,
     };
 
-    if bench > 0 {
+    if let Some(bench) = bench {
         let _ = renderer.render(width, height, &ui, &scene);
-        let start = std::time::Instant::now();
+        let mut durations = Vec::with_capacity(bench);
         for _ in 0..bench {
+            let start = Instant::now();
             let _ = renderer.render(width, height, &ui, &scene);
+            durations.push(start.elapsed().as_secs_f64() * 1000.0);
         }
-        let elapsed = start.elapsed();
+        durations.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let min = durations.first().copied().unwrap_or(0.0);
+        let max = durations.last().copied().unwrap_or(0.0);
+        let median = durations[durations.len() / 2];
+        let p95 = durations[((durations.len() as f64 * 0.95) as usize).min(durations.len() - 1)];
+        let avg: f64 = durations.iter().sum::<f64>() / durations.len() as f64;
         println!(
-            "{} frames, {:.2} ms/frame",
+            "{} frames, min {:.2} median {:.2} p95 {:.2} max {:.2} avg {:.2} ms/frame ({}x{}, {})",
             bench,
-            elapsed.as_secs_f64() * 1000.0 / bench as f64
+            min,
+            median,
+            p95,
+            max,
+            avg,
+            width,
+            height,
+            if grid { "grid" } else { "carousel" }
         );
         return Ok(());
     }
 
-    let pixmap = renderer.render(width, height, &ui, &scene);
+    let out = out.ok_or("render: --out FILE is required")?;
+    let pixmap = renderer.render(width, height, &ui, &scene).ok_or("render failed")?;
+    if let Some(parent) = Path::new(&out).parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
     pixmap.save_png(&out)?;
     println!("{}", out.display());
     Ok(())
