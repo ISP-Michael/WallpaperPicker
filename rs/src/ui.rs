@@ -142,6 +142,7 @@ pub struct GridLayout {
 }
 
 impl GridLayout {
+    #[allow(dead_code)]
     pub fn tile_rect(&self, index: usize) -> Option<Rect> {
         let cols = self.cols.max(1);
         let row = index / cols;
@@ -170,6 +171,7 @@ pub struct Frame {
     pub carousel: CarouselLayout,
     pub grid: GridLayout,
     pub retry: Rect,
+    pub grid_scroll: Option<f32>,
 }
 
 fn padded(rect: Rect, pad: f32) -> Rect {
@@ -612,12 +614,20 @@ impl UiState {
 
     pub fn ensure_grid_visible(&mut self, grid: &GridLayout) {
         let cols = grid.cols.max(1);
-        let row = self.selected / cols;
-        if row < grid.scroll_row {
-            self.scroll_row = row;
-        } else if row >= grid.scroll_row + grid.rows_visible {
-            self.scroll_row = row + 1 - grid.rows_visible;
+        let total_rows = self.filtered.len().div_ceil(cols);
+        let max_top = total_rows.saturating_sub(grid.rows_visible);
+        let mut scroll = grid.scroll_row.min(max_top);
+        if self.filtered.is_empty() {
+            self.scroll_row = 0;
+            return;
         }
+        let row = (self.selected / cols).min(total_rows.saturating_sub(1));
+        if row < scroll {
+            scroll = row;
+        } else if row >= scroll + grid.rows_visible {
+            scroll = row + 1 - grid.rows_visible;
+        }
+        self.scroll_row = scroll.min(max_top);
     }
 
     pub fn scroll_grid(&mut self, direction: i32, grid: &GridLayout, count: usize) {
@@ -860,6 +870,7 @@ impl UiState {
             carousel,
             grid,
             retry,
+            grid_scroll: None,
         }
     }
 
@@ -888,20 +899,31 @@ impl UiState {
                 }
             }
             ViewMode::Grid => {
-                if frame.grid.rect.contains(x, y) && frame.grid.cell_w > 0.0 {
+                if frame.grid.rect.contains(x, y)
+                    && frame.grid.cell_w > 0.0
+                    && frame.grid.cell_h > 0.0
+                {
+                    let visual = frame.grid_scroll.unwrap_or(frame.grid.scroll_row as f32);
                     let local_x = x - frame.grid.rect.x;
-                    let local_y =
-                        y - frame.grid.rect.y + frame.grid.scroll_row as f32 * frame.grid.cell_h;
+                    let local_y = y - frame.grid.rect.y;
                     if local_x >= 0.0 && local_y >= 0.0 {
                         let col = (local_x / frame.grid.cell_w).floor() as usize;
-                        let row = (local_y / frame.grid.cell_h).floor() as usize;
-                        if col < frame.grid.cols {
+                        let row_f = local_y / frame.grid.cell_h + visual;
+                        if row_f >= 0.0 && col < frame.grid.cols {
+                            let row = row_f.floor() as usize;
                             let index = row * frame.grid.cols + col;
                             if index < self.filtered.len() {
-                                if let Some(rect) = frame.grid.tile_rect(index) {
-                                    if rect.contains(x, y) {
-                                        return Hover::Tile(index);
-                                    }
+                                let tile_x = frame.grid.rect.x + col as f32 * frame.grid.cell_w;
+                                let tile_y =
+                                    frame.grid.rect.y + (row as f32 - visual) * frame.grid.cell_h;
+                                let tile_w = frame.grid.cell_w - 12.0;
+                                let tile_h = frame.grid.cell_h - 12.0;
+                                if x >= tile_x
+                                    && x < tile_x + tile_w
+                                    && y >= tile_y
+                                    && y < tile_y + tile_h
+                                {
+                                    return Hover::Tile(index);
                                 }
                             }
                         }
@@ -984,6 +1006,38 @@ mod tests {
         assert_eq!(ui.hit(&frame, gap_x, gap_y), Hover::None);
         assert!(frame.content_contains(gap_x, gap_y, ViewMode::Grid));
         assert!(!frame.content_contains(10.0, 10.0, ViewMode::Grid));
+    }
+
+    #[test]
+    fn ensure_grid_visible_clamps_after_filter_shrink() {
+        let mut ui = ui_with(40);
+        ui.view = ViewMode::Grid;
+        ui.scroll_row = 5;
+        ui.selected = 0;
+        ui.filtered.truncate(11);
+        let frame = ui.frame(1920, 1080);
+        ui.ensure_grid_visible(&frame.grid);
+        let total_rows = 11usize.div_ceil(frame.grid.cols);
+        let max_top = total_rows.saturating_sub(frame.grid.rows_visible);
+        assert!(
+            ui.scroll_row <= max_top,
+            "scroll_row={} max_top={max_top}",
+            ui.scroll_row
+        );
+        assert_eq!(ui.scroll_row, 0);
+    }
+
+    #[test]
+    fn grid_hit_uses_visual_scroll_offset() {
+        let mut ui = ui_with(40);
+        ui.view = ViewMode::Grid;
+        ui.selected = 6;
+        let mut frame = ui.frame(1920, 1080);
+        frame.grid_scroll = Some(0.5);
+        let x = frame.grid.rect.x + 20.0;
+        let y = frame.grid.rect.y + frame.grid.cell_h * 0.5 + 20.0;
+        let hit = ui.hit(&frame, x, y);
+        assert_eq!(hit, Hover::Tile(frame.grid.cols));
     }
 
     #[test]

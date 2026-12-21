@@ -3,7 +3,7 @@
 # Thresholds are deliberately generous; they guard against arena leaks like 424 MB.
 set -euo pipefail
 
-hidden_limit_mb="${HIDDEN_LIMIT_MB:-40}"
+hidden_limit_mb="${HIDDEN_LIMIT_MB:-64}"
 open_limit_mb="${OPEN_LIMIT_MB:-180}"
 pid="$(systemctl --user show -p MainPID --value wallpaper-picker.service 2>/dev/null || true)"
 if [[ -z "$pid" || "$pid" == "0" || ! -r "/proc/$pid/status" ]]; then

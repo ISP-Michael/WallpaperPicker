@@ -371,7 +371,8 @@ fn render_cli(raw_args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
         ui.view = ViewMode::Grid;
     }
 
-    let layout = ui.frame(width, height);
+    let (ui_width, ui_height) = render::ui_canvas_size(width, height, scale);
+    let layout = ui.frame(ui_width, ui_height);
     if ui.view == ViewMode::Grid {
         ui.ensure_grid_visible(&layout.grid);
     }

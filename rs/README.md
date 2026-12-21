@@ -8,7 +8,7 @@ QML/Quickshell в корне репозитория — legacy fallback, осн�
 ```bash
 cd ~/Data/Projects/WallpaperPicker/rs
 nix develop .. --command cargo build --release   # release (версия 1.0.0)
-nix develop .. --command cargo test              # 41 тест: unit + golden/perf/fuzz/layered
+nix develop .. --command cargo test              # 43 теста: unit + golden/perf/fuzz/layered
 ./run.sh toggle|open|close|reload|ping|status|trim|theme-toggle|quit
 ./run.sh apply /abs/path/to/wallpaper.jpg
 ```
@@ -168,11 +168,11 @@ noctalia/fontconfig, `MALLOC_ARENA_MAX=2`), `profile.lua` вызывает
   слоёного и полного кадра проверяется unit-тестом (допуск ≤2 по каналу).
 - `scripts/ci.sh` — fmt + clippy (`-D warnings`) + тесты (используется в
   `.github/workflows/ci.yml`); `scripts/rss-check.sh` — read-only проверка RSS
-  живого systemd-демона (скрыт < 40 МБ, открыт < 180 МБ).
+  живого systemd-демона (скрыт < 64 МБ — после открытия/закрытия glibc может держать арены; открыт < 180 МБ).
 
 ## Тесты
 
-`nix develop .. --command cargo test` — 41 тест: `Color::hex` (ASCII +
+`nix develop .. --command cargo test` — 43 теста: `Color::hex` (ASCII +
 fuzz), hue-границы, `elide_middle` (узкие ширины + fuzz), `ipc::parse`
 (пробелы/кавычки + fuzz), геометрия капсулы на 4 разрешениях, hit-test сетки
 (под сеткой, зазоры, underflow), `rows_visible`, сохранение выбора через
@@ -185,7 +185,8 @@ RSS тестового процесса, golden PNG (карусель/сетка
 окружении нет DejaVu Sans — например в sandbox Nix build), нормализация тегов/
 сортировки/избранного, фильтры `#tag`/`#fav`, layered vs full рендер и
 fallback `damage_enabled=false`, тест `ui_canvas_size` (zoom 1.25 + fractional
-масштаб дают согласованный физический canvas), easing `GridScrollAnimation`.
+масштаб дают согласованный физический canvas), easing `GridScrollAnimation`,
+clamp `ensure_grid_visible`, hit-test со слоёным visual offset сетки.
 Golden обновить: `WP_BLESS_GOLDEN=1 cargo test golden`.
 
 ## Ограничения (актуально)

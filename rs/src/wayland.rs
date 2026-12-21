@@ -51,7 +51,7 @@ use crate::ipc::{Cmd, Msg, ThumbEntry};
 use crate::library::Library;
 use crate::render::Renderer;
 use crate::theme::{Mode, PaletteSnapshot};
-use crate::ui::{Focus, Frame, Hover, TagEdit, UiState, ViewMode};
+use crate::ui::{Focus, Frame, Hover, TagEdit, UiState, ViewMode, search_clear_rect};
 use crate::wallpapers;
 
 pub struct Daemon {
@@ -414,7 +414,7 @@ impl Daemon {
             self.height,
             self.scale,
             self.render_scale(),
-            self.fractional_scale.is_some(),
+            self.fractional_active(),
             self.visible,
             match self.ui.view {
                 ViewMode::Carousel => "carousel",
@@ -629,6 +629,15 @@ impl Daemon {
                 }
                 self.thumbs_job = None;
                 for entry in entries {
+                    let current_key = self
+                        .ui
+                        .all
+                        .iter()
+                        .find(|item| item.path == entry.path)
+                        .map(|item| item.cache_key);
+                    if current_key != Some(entry.key) {
+                        continue;
+                    }
                     match entry.result {
                         Ok((pixmap, category)) => {
                             if let Some(item) =
@@ -899,8 +908,12 @@ impl Daemon {
         }
     }
 
+    fn fractional_active(&self) -> bool {
+        self.fractional_scale.is_some() && self.viewport.is_some()
+    }
+
     fn render_scale(&self) -> f32 {
-        if self.fractional_scale.is_some() {
+        if self.fractional_active() {
             (self.scale120 as f32 / 120.0).clamp(0.5, 4.0)
         } else {
             self.scale as f32
@@ -919,9 +932,19 @@ impl Daemon {
         crate::render::ui_canvas_size(self.width.max(1), self.height.max(1), self.render_scale())
     }
 
+    fn grid_scroll_visual(&self) -> Option<f32> {
+        let now = Instant::now();
+        self.grid_scroll_anim
+            .as_ref()
+            .filter(|animation| animation.running(now))
+            .map(|animation| animation.value(now))
+    }
+
     fn ui_frame(&self) -> Frame {
         let (width, height) = self.ui_size();
-        self.ui.frame(width, height)
+        let mut frame = self.ui.frame(width, height);
+        frame.grid_scroll = self.grid_scroll_visual();
+        frame
     }
 
     fn map_pointer(&self, x: f32, y: f32) -> (f32, f32) {
@@ -941,7 +964,7 @@ impl Daemon {
         self.renderer.clear_cache();
         self.card_anim.clear();
         self.grid_scroll_anim = None;
-        self.grid_scroll_target = 0.0;
+        self.grid_scroll_target = self.ui.scroll_row as f32;
         self.background_fade = None;
         self.background = None;
         self.bg_job = None;
@@ -984,16 +1007,16 @@ impl Daemon {
         layer.set_exclusive_zone(-1);
         layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
         layer.set_size(0, 0);
-        if let Some(manager) = &self.fractional_manager {
-            let fractional = manager.get_fractional_scale(layer.wl_surface(), &self.qh, ());
-            self.fractional_scale = Some(fractional);
-            self.fractional_received = false;
-        }
         if let Some(viewporter) = &self.viewporter {
+            if let Some(manager) = &self.fractional_manager {
+                let fractional = manager.get_fractional_scale(layer.wl_surface(), &self.qh, ());
+                self.fractional_scale = Some(fractional);
+                self.fractional_received = false;
+            }
             let viewport = viewporter.get_viewport(layer.wl_surface(), &self.qh, ());
             self.viewport = Some(viewport);
         }
-        let buffer_scale = if self.fractional_scale.is_some() {
+        let buffer_scale = if self.fractional_active() {
             1
         } else {
             self.scale
@@ -1491,7 +1514,7 @@ impl Daemon {
             background,
             background_fade: fade,
             card_x: Some(&card_x),
-            animating: card_animating,
+            animating: card_animating || grid_scroll.is_some(),
             grid_scroll,
         };
         if self
@@ -1598,7 +1621,7 @@ impl Daemon {
             return;
         };
         let surface = layer.wl_surface();
-        if self.fractional_scale.is_some() {
+        if self.fractional_active() {
             surface.set_buffer_scale(1);
             if let Some(viewport) = &self.viewport {
                 viewport.set_source(0.0, 0.0, physical_w as f64, physical_h as f64);
@@ -2047,9 +2070,15 @@ impl Daemon {
             self.on_key_tag(event, repeat);
             return;
         }
-        if self.ui.show_help && event.keysym == Keysym::Escape && !repeat {
-            self.ui.show_help = false;
-            self.schedule_redraw();
+        if self.ui.show_help {
+            let toggle = (event.keysym == Keysym::Escape && !repeat)
+                || (!repeat
+                    && ((event.raw_code == 53 && self.shift)
+                        || event.utf8.as_deref() == Some("?")));
+            if toggle {
+                self.ui.show_help = false;
+                self.schedule_redraw();
+            }
             return;
         }
         if self.ui.focus == Focus::Search {
@@ -2285,12 +2314,13 @@ impl Daemon {
                 return;
             };
             self.library.set_tags(&edit.name, &edit.input);
-            if let Err(err) = self.library.save() {
-                self.show_message(format!("Could not save tags: {err}"));
-            }
+            let saved = self.library.save();
             let keep = self.ui.selected_path();
             self.refresh_library_views(keep);
-            self.show_message(format!("Tags saved: {}", edit.name));
+            match saved {
+                Ok(()) => self.show_message(format!("Tags saved: {}", edit.name)),
+                Err(err) => self.show_message(format!("Could not save tags: {err}")),
+            }
             return;
         }
         let len = self
@@ -2529,28 +2559,30 @@ impl Daemon {
                     return;
                 };
                 let added = self.library.toggle_favorite(&item.name);
-                if let Err(err) = self.library.save() {
-                    self.show_message(format!("Could not save favorites: {err}"));
-                }
+                let saved = self.library.save();
                 let keep = self.ui.selected_path();
                 self.refresh_library_views(keep);
-                self.show_message(if added {
-                    format!("★ Added to favorites: {}", item.name)
-                } else {
-                    format!("Removed from favorites: {}", item.name)
-                });
+                match saved {
+                    Ok(()) => self.show_message(if added {
+                        format!("★ Added to favorites: {}", item.name)
+                    } else {
+                        format!("Removed from favorites: {}", item.name)
+                    }),
+                    Err(err) => self.show_message(format!("Could not save favorites: {err}")),
+                }
             }
             's' => {
                 if repeat {
                     return;
                 }
                 self.library.sort = self.library.sort.next();
-                if let Err(err) = self.library.save() {
-                    self.show_message(format!("Could not save sort: {err}"));
-                }
+                let saved = self.library.save();
                 let keep = self.ui.selected_path();
                 self.refresh_library_views(keep);
-                self.show_message(format!("Sort: {}", self.library.sort.label()));
+                match saved {
+                    Ok(()) => self.show_message(format!("Sort: {}", self.library.sort.label())),
+                    Err(err) => self.show_message(format!("Could not save sort: {err}")),
+                }
             }
             't' => {
                 if repeat {
@@ -2725,7 +2757,7 @@ impl Daemon {
         x: f32,
         y: f32,
     ) {
-        if !self.visible {
+        if !self.visible || self.ui.tag_edit.is_some() || self.ui.show_help {
             return;
         }
         self.last_pointer = Some((x, y));
@@ -2818,7 +2850,7 @@ impl CompositorHandler for Daemon {
             return;
         }
         let factor = new_factor.clamp(1, 4);
-        if self.fractional_scale.is_some() {
+        if self.fractional_active() {
             self.scale = factor;
             if !self.fractional_received {
                 let target = factor as u32 * 120;
@@ -2851,7 +2883,7 @@ impl CompositorHandler for Daemon {
         self.renderer.clear_cache();
         self.card_anim.clear();
         self.grid_scroll_anim = None;
-        self.grid_scroll_target = 0.0;
+        self.grid_scroll_target = self.ui.scroll_row as f32;
         self.background_fade = None;
         self.background = None;
         self.bg_job = None;
@@ -3197,7 +3229,10 @@ impl PointerHandler for Daemon {
                     self.pressed = Some((x as f32, y as f32));
                     self.last_pointer = Some((x as f32, y as f32));
                     let frame = self.ui_frame();
-                    if frame.bar.search.contains(x as f32, y as f32) {
+                    let clear_hit = !self.ui.query.is_empty()
+                        && search_clear_rect(&frame).contains(x as f32, y as f32);
+                    let modal = self.ui.tag_edit.is_some() || self.ui.show_help;
+                    if !modal && !clear_hit && frame.bar.search.contains(x as f32, y as f32) {
                         let caret = self.search_caret_from_x(&frame, x as f32);
                         self.ui.focus = Focus::Search;
                         self.ui.caret = caret;

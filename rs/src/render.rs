@@ -149,6 +149,7 @@ struct ContentKey {
     media_sig: u64,
     favorites_sig: u64,
     grid_scroll: Option<u32>,
+    empty_filtering: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -640,6 +641,7 @@ impl Renderer {
             media_sig: sig,
             favorites_sig: fav_sig,
             grid_scroll: scene.grid_scroll.map(f32::to_bits),
+            empty_filtering: ui.color_filter != 0 || !ui.query.trim().is_empty(),
         }
     }
 
@@ -682,6 +684,8 @@ impl Renderer {
         let pw = (right - origin_x).max(1.0) as u32;
         let ph = (bottom - origin_y).max(1.0) as u32;
         if pw > 4096 || ph > 4096 {
+            self.bar_cache = None;
+            self.bar_key = None;
             return false;
         }
         let mut cache = match self.bar_cache.take() {
@@ -691,7 +695,11 @@ impl Renderer {
             }
             _ => match Pixmap::new(pw, ph) {
                 Some(pixmap) => pixmap,
-                None => return false,
+                None => {
+                    self.bar_cache = None;
+                    self.bar_key = None;
+                    return false;
+                }
             },
         };
         {
@@ -717,7 +725,7 @@ impl Renderer {
     }
 
     fn hint_info(&self, width: f32, height: f32, ui: &UiState) -> Option<(String, Rect)> {
-        if width < 720.0 {
+        if width < 576.0 {
             return None;
         }
         let label = self.hint_label(ui);
@@ -1473,7 +1481,7 @@ impl Renderer {
         }
 
         if ui.favorites.contains(&item.name) {
-            self.draw_favorite_badge(pixmap, rect, &ui.theme);
+            self.draw_favorite_badge(pixmap, rect, &ui.theme, None);
         }
 
         if current {
@@ -1484,7 +1492,13 @@ impl Renderer {
         }
     }
 
-    fn draw_favorite_badge(&self, pixmap: &mut Pixmap, rect: Rect, theme: &Theme) {
+    fn draw_favorite_badge(
+        &self,
+        pixmap: &mut Pixmap,
+        rect: Rect,
+        theme: &Theme,
+        clip: Option<Rect>,
+    ) {
         let size = 22.0;
         let pill = Rect {
             x: rect.x + 10.0,
@@ -1492,6 +1506,15 @@ impl Renderer {
             w: size,
             h: size,
         };
+        if let Some(clip) = clip {
+            if pill.x < clip.x
+                || pill.y < clip.y
+                || pill.x + pill.w > clip.right()
+                || pill.y + pill.h > clip.bottom()
+            {
+                return;
+            }
+        }
         fill_round(pixmap, pill, 11.0, theme.surface.with_alpha(0.86));
         let width = self.text.width("★", 12.0, false);
         self.text.draw(
@@ -1563,7 +1586,7 @@ impl Renderer {
         let thumbs = scene.thumbs;
         let visual = scene.grid_scroll.unwrap_or(grid.scroll_row as f32);
         let cols = grid.cols.max(1);
-        let start_row = (visual.floor().max(0.0) as usize).min(grid.scroll_row);
+        let start_row = visual.floor().max(0.0) as usize;
         let rows_span = (grid.rect.h / grid.cell_h.max(1.0)).ceil() as usize + 2;
         let start_index = start_row * cols;
         let end_index = ((start_row + rows_span + 1) * cols).min(ui.filtered.len());
@@ -1627,7 +1650,7 @@ impl Renderer {
                 );
             }
             if ui.favorites.contains(&item.name) {
-                self.draw_favorite_badge(pixmap, tile, theme);
+                self.draw_favorite_badge(pixmap, tile, theme, Some(grid.rect));
             }
         }
         self.tiles.retain(|key, _| keep_tiles.contains(key));

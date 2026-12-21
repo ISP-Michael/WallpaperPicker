@@ -30,7 +30,17 @@
         nativeBuildInputs = [
           pkgs.makeWrapper
           pkgs.pkg-config
+          pkgs.fontconfig
+          pkgs.dejavu_fonts
         ];
+
+        preCheck = ''
+          export FONTCONFIG_FILE=${pkgs.makeFontsConf {
+            fontDirectories = [
+              pkgs.dejavu_fonts
+            ];
+          }}
+        '';
 
         buildInputs = [
           pkgs.libxkbcommon
